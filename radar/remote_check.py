@@ -167,10 +167,14 @@ def run(conn: sqlite3.Connection, limit: int = 20, spacing: int = liveness.SPACI
             unread.append(r)
     conn.commit()
 
-    # Then LinkedIn's public page, the same request the status check makes.
+    # Then LinkedIn's public page, the same request the status check makes. A page that wouldn't read or was gone
+    # waits liveness.RECHECK_HOURS before it's tried again, so it can't hold the front of the line every run.
+    recheck_after = (datetime.now(timezone.utc) - timedelta(hours=liveness.RECHECK_HOURS)).isoformat()
     checked = strikes = 0
     for r in unread:
-        if checked >= limit:
+        signals = json.loads(r["signals"] or "{}")
+        if checked >= limit or (signals.get("linkedin_status") in ("gone", "unreadable")
+                                and signals.get("linkedin_checked_at", "") > recheck_after):
             counts["waiting"] += 1
             continue
         sighting = conn.execute("SELECT source_job_id FROM sightings WHERE job_id = ? AND source = 'linkedin'",
@@ -182,20 +186,30 @@ def run(conn: sqlite3.Connection, limit: int = 20, spacing: int = liveness.SPACI
             time.sleep(spacing)
         status, details = liveness.check_linkedin(sighting["source_job_id"])
         checked += 1
-        if status == "rate_limited":
-            counts["rate_limited"] += 1
+        if status in ("rate_limited", "unreachable"):
+            counts["rate_limited"] += status == "rate_limited"
             strikes += 1
-            if not patient or strikes > 4:
+            if status == "unreachable" or not patient or strikes > 4:
                 counts["waiting"] += len(unread) - unread.index(r)
                 break
             time.sleep(180)
             continue
         strikes = 0
-        if status == "error":
-            counts["errors"] += 1
+        signals = json.loads(conn.execute("SELECT signals FROM jobs WHERE id = ?", (r["id"],)).fetchone()[0] or "{}")
+        if status in ("gone", "error"):
+            if status == "gone" and liveness.mark_gone(signals):
+                conn.execute("UPDATE jobs SET status = 'closed', filter_reason = 'removed from LinkedIn' WHERE id = ?",
+                             (r["id"],))
+                counts["closed"] += 1
+            else:
+                counts["errors"] += 1
+                if status == "error":
+                    signals.update(linkedin_status="unreadable", linkedin_checked_at=now())
+            conn.execute("UPDATE jobs SET signals = ? WHERE id = ?", (json.dumps(signals, sort_keys=True), r["id"]))
+            conn.commit()
             continue
         description = details.pop("description", "")
-        signals = json.loads(conn.execute("SELECT signals FROM jobs WHERE id = ?", (r["id"],)).fetchone()[0] or "{}")
+        signals.pop("linkedin_gone", None)
         signals.update(details, linkedin_status=status, linkedin_checked_at=now())
         conn.execute("UPDATE jobs SET signals = ? WHERE id = ?", (json.dumps(signals, sort_keys=True), r["id"]))
         if len(description) >= 500:

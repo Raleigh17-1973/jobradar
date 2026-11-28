@@ -215,9 +215,34 @@ def cmd_search(args, settings) -> None:
           + (", rate-limited" if c["rate_limited"] else "") + (f", {c['errors']} errors" if c["errors"] else "") + ".")
 
 
+def _linkedin_note(c: dict) -> str:
+    return ((f", {c['removed']} removed from LinkedIn" if c.get("removed") else "")
+            + (f", {c['gone']} not found" if c.get("gone") else "")
+            + (f", {c['error']} unreadable" if c.get("error") else "")
+            + (", rate-limited" if c.get("rate_limited") else "")
+            + (", LinkedIn unreachable" if c.get("unreachable") else ""))
+
+
+def _linkedin_descriptions_first(settings) -> dict:
+    """LinkedIn lets only a few public job pages through at a time, so before the searches and the other LinkedIn
+    checks, jobs that already passed your filters and the employer-board lookup get its first reads, for their
+    descriptions. Newest first, stopping at the first rate-limit."""
+    prefs = config.load("preferences")
+    limit = int(prefs.get("linkedin_descriptions_first", 25) or 0)
+    if not limit:
+        return {"checked": 0, "rate_limited": 0}
+    conn = store.connect(config.project_path(settings["paths"]["db"]))
+    c = liveness.run_checks(conn, limit=limit, missing_only=True)
+    if c["checked"]:
+        print(f"LinkedIn descriptions first: {c['checked']} read, {c['described']} saved, {c['closed']} closed"
+              + _linkedin_note(c) + ".")
+    return c
+
+
 def cmd_run(args, settings) -> None:
     """The scheduled pipeline up to the point where Claude takes over."""
     cmd_collect(argparse.Namespace(days=args.days, no_label=args.no_label, quiet=True), settings)
+    first = _linkedin_descriptions_first(settings)
     cmd_search(args, settings)
     watch = config.load("watchlist")
     if watch.get("enabled") and watchlist.due(store.connect(config.project_path(settings["paths"]["db"])),
@@ -232,7 +257,10 @@ def cmd_run(args, settings) -> None:
     # The lookup can add pay that was missing from the alert, so re-check the pay floor.
     conn = store.connect(config.project_path(settings["paths"]["db"]))
     filters.run(conn, config.load("preferences"), recheck=True)
-    cmd_verify(argparse.Namespace(limit=None), settings)
+    # The closed-job check gets what's left of this run's LinkedIn reads, and none once LinkedIn has said stop.
+    per_run = config.load("preferences").get("linkedin_checks_per_run", 40)
+    left = 0 if (first["rate_limited"] or first.get("unreachable")) else max(per_run - first["checked"], 0)
+    cmd_verify(argparse.Namespace(limit=left), settings)
     c = describe.run(conn)
     network.match_jobs(conn)
     _close_duplicates(conn)
@@ -253,7 +281,7 @@ def cmd_describe(args, settings) -> None:
     if args.linkedin_limit:
         lc = liveness.run_checks(conn, limit=args.linkedin_limit, spacing=args.spacing, patient=args.patient)
         print(f"LinkedIn: {lc['described']} descriptions, {lc['closed']} closed, {lc['open']} open"
-              + (", rate-limited" if lc["rate_limited"] else "") + ".")
+              + _linkedin_note(lc) + ".")
     print(f"{describe.missing(conn)} live jobs still have no description (./jr export --missing-descriptions).")
 
 
@@ -472,10 +500,15 @@ def cmd_verify(args, settings) -> None:
     """Closed on LinkedIn? Older than the age limit? Both take jobs out of review."""
     conn = store.connect(config.project_path(settings["paths"]["db"]))
     prefs = config.load("preferences")
-    if prefs.get("linkedin_status_check", True):
-        c = liveness.run_checks(conn, limit=args.limit or prefs.get("linkedin_checks_per_run", 40))
+    limit = prefs.get("linkedin_checks_per_run", 40) if args.limit is None else args.limit
+    if prefs.get("linkedin_status_check", True) and not limit:
+        print("LinkedIn status: skipped this run (LinkedIn was rate-limiting, or the description pass used its reads).")
+    elif prefs.get("linkedin_status_check", True):
+        c = liveness.run_checks(conn, limit=limit)
         note = " (LinkedIn rate-limited; the rest wait for the next run)" if c["rate_limited"] else ""
-        print(f"LinkedIn status: {c['open']} open, {c['closed']} no longer accepting applications, {c['error']} unreadable{note}.")
+        print(f"LinkedIn status: {c['open']} open, {c['closed']} no longer accepting applications"
+              + (f", {c['removed']} removed from LinkedIn" if c["removed"] else "")
+              + f", {c['error'] + c['gone'] - c['removed']} unreadable{note}.")
     e = liveness.expire_old(conn, prefs.get("max_posting_age_days", 14))
     print(f"Age limit ({prefs.get('max_posting_age_days', 14)} days): {e['expired']} dropped from review, "
           f"{e['flagged']} of your queued/held jobs flagged as old.")
