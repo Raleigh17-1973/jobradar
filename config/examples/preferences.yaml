@@ -19,6 +19,9 @@ max_posting_age_days: 14
 # LinkedIn rate-limits this page hard, so only a few checks fit in each run.
 linkedin_status_check: true
 linkedin_checks_per_run: 30
+# Jobs without a description are first searched by title on their company's own Workday careers site, when Job
+# Radar knows it (no LinkedIn reads). This many per run, newest first; 0 turns it off.
+workday_searches_per_run: 200
 # Before the searches, read this many LinkedIn pages for jobs that passed your filters but have no description yet.
 # They come out of linkedin_checks_per_run, and the closed-job check gets what's left. 0 turns this off.
 linkedin_descriptions_first: 25

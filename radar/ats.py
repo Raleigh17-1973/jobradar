@@ -134,12 +134,15 @@ def smartrecruiters(slug: str) -> Optional[List[Posting]]:
             for j in data["content"]]
 
 
-# Pay stated in a posting's text: "Estimated salary range: $80,000 to $130,000", "$150K - $190K".
-_TEXT_PAY = re.compile(r"\$\s?(\d[\d,]*)\s*([Kk])?\s*(?:-|–|—|to)\s*\$?\s?(\d[\d,]*)\s*([Kk])?")
+# Pay stated in a posting's text: "Estimated salary range: $80,000 to $130,000", "$150K - $190K",
+# "$176,600.00 to $294,300.00", and Workday's "187,500 USD – 364,000 USD".
+_CENTS = r"(?:\.\d{2})?"
+_TEXT_PAY = [re.compile(rf"\$\s?(\d[\d,]*){_CENTS}\s*([Kk])?\s*(?:USD\s*)?(?:-|–|—|to)\s*\$?\s?(\d[\d,]*){_CENTS}\s*([Kk])?"),
+             re.compile(rf"\b(\d[\d,]*){_CENTS}\s*([Kk])?\s*USD\s*(?:-|–|—|to)\s*(\d[\d,]*){_CENTS}\s*([Kk])?\s*USD")]
 
 
 def _pay_in_text(text: str) -> Tuple[Optional[int], Optional[int]]:
-    for lo, lo_k, hi, hi_k in _TEXT_PAY.findall(text or ""):
+    for lo, lo_k, hi, hi_k in (m for pattern in _TEXT_PAY for m in pattern.findall(text or "")):
         lo_n = int(lo.replace(",", "")) * (1000 if lo_k else 1)
         hi_n = int(hi.replace(",", "")) * (1000 if hi_k else 1)
         if 20000 <= lo_n <= hi_n:      # annual salaries only; skips hourly rates and funding amounts

@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from radar import ats, config, dashboard, filters, store, google_jobs, history, network, packet, remote_check, watchlist
-from radar import liveness, vc_boards
+from radar import career_sites, describe, liveness, vc_boards
 from radar.parsers import ParsedJob
 from radar.store import connect, upsert_job
 
@@ -560,6 +560,7 @@ class LinkedInPages(unittest.TestCase):
             order.clear()
             with mock.patch.multiple(main,
                                      cmd_collect=lambda *a: order.append("collect"),
+                                     _career_sites=lambda s: order.append("workday"),
                                      _linkedin_descriptions_first=lambda s: order.append("descriptions") or first,
                                      cmd_search=lambda *a: order.append("search"),
                                      cmd_filter=lambda *a: None, cmd_resolve=lambda *a: None,
@@ -573,7 +574,102 @@ class LinkedInPages(unittest.TestCase):
                  mock.patch.object(main.network, "match_jobs"), \
                  mock.patch("builtins.print"):
                 main.cmd_run(mock.Mock(days=1, no_label=True), {"paths": {"db": "x"}})
-            self.assertEqual(order, ["collect", "descriptions", "search", ("verify", want_left)])
+            # Employer sites come before LinkedIn's few reads, and again for the searches' new jobs.
+            self.assertEqual(order, ["collect", "workday", "descriptions", "search", "workday", ("verify", want_left)])
+
+
+class CareerSites(unittest.TestCase):
+    """Jobs seen on LinkedIn or Google, read on the company's own Workday site instead."""
+    SITE = "https://acme.wd5.myworkdayjobs.com/Acme_Careers"
+    DESC = "What the role does and what it needs. Base salary range $180,000.00 to $240,000.00. " * 8
+
+    def setUp(self):
+        self.conn = connect(":memory:")
+
+    def job(self, n, company="Acme", title=None, apply_url=None, job_status="candidate", description=None, day=27):
+        job_id, _ = upsert_job(self.conn, ParsedJob("linkedin", str(n), title or f"Program Manager {n}", company, "Remote"))
+        self.conn.execute("UPDATE jobs SET status = ?, apply_url = ?, description = ?, first_seen = ? WHERE id = ?",
+                          (job_status, apply_url, description,
+                           (datetime.now(timezone.utc) - timedelta(days=28 - day)).isoformat(), job_id))
+        self.conn.commit()
+        return job_id
+
+    def row(self, job_id):
+        return self.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+
+    def listing(self, title, n):
+        return ats.Posting("workday", title, f"{self.SITE}/job/Chicago-IL/{title.replace(' ', '-')}_R{n}", "Chicago, IL")
+
+    def test_site_from_any_workday_link(self):
+        base = career_sites.site_base
+        self.assertEqual(base("https://acme.wd5.myworkdayjobs.com/en-US/Acme_Careers/job/Chicago-IL/PM_R1"), self.SITE)
+        self.assertEqual(base("https://acme.wd5.myworkdayjobs.com/Acme_Careers"), self.SITE)
+        self.assertEqual(base("https://ACME.wd5.myworkdayjobs.com/wday/cxs/acme/Acme_Careers/job/x"), self.SITE)
+        self.assertIsNone(base("https://acme.wd5.myworkdayjobs.com/job/Chicago/PM_R1"))
+        self.assertIsNone(base("https://boards.greenhouse.io/acme/jobs/1"))
+        self.assertIsNone(base(None))
+        self.assertEqual(career_sites._query("Senior PM (Remote) – AI, Data/ML"), "Senior PM AI Data ML")
+
+    def test_known_site_gives_the_description_apply_link_and_pay(self):
+        self.job(1, apply_url=f"{self.SITE}/job/Chicago-IL/Old-Role_R1", job_status="applied", description=self.DESC)
+        stuck = self.job(2, title="Senior Program Manager, AI Platform")
+        other = self.job(3, company="Globex")           # no known site: left to LinkedIn
+        found = {"text": self.DESC, "open": True, "posted_days": 2, "source": "workday"}
+        listings = [self.listing("Senior Program Manager AI Platform", 2), self.listing("Program Analyst", 3)]
+        with mock.patch.object(career_sites, "search", return_value=("ok", listings)) as search, \
+             mock.patch.object(describe, "from_workday", return_value=found):
+            c = career_sites.run(self.conn, spacing=0)
+            self.assertEqual((c["searched"], c["described"], c["sites"]), (1, 1, 1))
+            self.assertEqual(search.call_args.args, (self.SITE, "Senior Program Manager, AI Platform"))
+            # A job already searched waits a day before the next search.
+            career_sites.run(self.conn, spacing=0)
+            self.assertEqual(search.call_count, 1)
+        r = self.row(stuck)
+        self.assertEqual((r["ats"], r["description_source"], r["apply_url"]), ("workday", "workday", listings[0].url))
+        self.assertEqual((r["salary_min"], r["salary_max"], r["salary_source"]), (180000, 240000, "posted"))
+        self.assertIsNotNone(r["posted_at"])
+        self.assertIsNone(self.row(other)["description"])
+
+    def test_a_closed_posting_closes_the_job_and_throttling_leaves_it(self):
+        self.job(1, apply_url=f"{self.SITE}/job/x/Old_R1", job_status="applied")
+        closed, waits = self.job(2, title="Program Manager 2"), self.job(3, title="Program Manager 3", day=20)
+        with mock.patch.object(career_sites, "search", side_effect=[("ok", [self.listing("Program Manager 2", 2)]),
+                                                                      ("throttled", [])]), \
+             mock.patch.object(describe, "from_workday", return_value={"open": False, "note": "Workday posting not found"}):
+            c = career_sites.run(self.conn, spacing=0)
+        self.assertEqual((c["closed"], c["left for next run"]), (1, 1))
+        self.assertEqual(self.row(closed)["status"], "closed")
+        self.assertNotIn("workday_checked_at", json.loads(self.row(waits)["signals"] or "{}"))
+
+    def test_a_site_that_lists_none_of_its_jobs_is_dropped(self):
+        self.job(1, apply_url=f"{self.SITE}/job/x/Old_R1", job_status="applied")
+        for n in range(2, 2 + career_sites.RETIRE_AFTER):
+            self.job(n)
+        with mock.patch.object(career_sites, "search", return_value=("ok", [self.listing("Warehouse Associate", 9)])):
+            c = career_sites.run(self.conn, spacing=0)
+        self.assertEqual((c["not listed"], c["sites dropped"]), (career_sites.RETIRE_AFTER, 1))
+        self.assertEqual(career_sites.sites(self.conn), {})
+
+    def test_claude_looks_up_each_company_once(self):
+        for n, company in enumerate(["Initech", "Initech", "Globex", "Hooli"], start=1):
+            self.job(n, company=company, title=f"Program Manager {n}")
+        wanted = career_sites.to_look_up(self.conn, 5)
+        self.assertEqual([(w["company"], w["jobs"]) for w in wanted][0], ("Initech", 2))
+        site = "https://initech.wd1.myworkdayjobs.com/en-US/Initech/job/x/PM_R1"
+        with mock.patch.object(career_sites, "answers", return_value=True), \
+             mock.patch.object(career_sites, "search", return_value=("ok", [])) as search:
+            c = career_sites.save(self.conn, [{"company": "Initech", "url": site},
+                                              {"company": "Globex", "url": None, "system": "Oracle"},
+                                              {"company": "Hooli", "url": None}])
+        self.assertEqual((c["workday"], c["other"], c["none"]), (1, 1, 1))
+        self.assertEqual(search.call_count, 2)          # Initech's two waiting jobs, searched right away
+        self.assertEqual(career_sites.sites(self.conn), {"initech": ["https://initech.wd1.myworkdayjobs.com/Initech"]})
+        self.assertEqual(career_sites.to_look_up(self.conn, 5), [])
+
+    def test_pay_with_cents_or_in_usd(self):
+        self.assertEqual(ats._pay_in_text("ranges from $176,600.00 to $294,300.00."), (176600, 294300))
+        self.assertEqual(ats._pay_in_text("187,500 USD – 364,000 USD for Level 4"), (187500, 364000))
+        self.assertEqual(ats._pay_in_text("$45 - $60 an hour"), (None, None))
 
 
 class HistoryMatch(unittest.TestCase):
