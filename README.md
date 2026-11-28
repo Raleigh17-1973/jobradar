@@ -16,8 +16,10 @@ spend an afternoon on setup, mostly writing down your own background and rules.
   Jobs (read in your own Chrome).
 - **Filters for free**, before Claude sees anything: title words, pay floor, location and remote checks, posting
   age, staffing firms and aggregators, duplicates and reposts of jobs you've already applied to.
-- **Scores with Claude** from the full description: hard filters, required versus preferred gaps, a 0–100 fit
-  score, and for the best ones a research brief (company news, ratings, pay, whether the posting is live).
+- **Scores with Claude** from the full description, read where the employer posted it when Job Radar can find it
+  (its own job board or Workday careers site), else from LinkedIn's public page: hard filters, required versus
+  preferred gaps, a 0–100 fit score, and for the best ones a research brief (company news, ratings, pay, whether the
+  posting is live).
 - **Shows a dashboard**, a private claude.ai page, with your Apply / Maybe / Skip choices synced back each hour.
   You can also talk with Claude from its Chat tab, about one job, a résumé or the whole search. With dashboard chat
   on, Claude answers within minutes and then live while you talk; otherwise the next hourly run answers.

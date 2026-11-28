@@ -4,6 +4,8 @@
   collect          read new alert emails into the jobs database (labels them if label_processed is on)
   filter           apply the free title, company and pay rules to new jobs
   resolve          find candidates on employer job boards (description, pay, apply link)
+  career-sites     each company's own careers site: Workday searches by title, and the sites Claude looks up
+                   (see radar/career_sites.py)
   remote-check     read city-tagged listings from the remote searches to see if they're really remote (after run)
   export          candidates as JSON for Claude to score
   save-scores      store Claude's scores and research briefs
@@ -39,8 +41,8 @@ from collections import Counter, defaultdict
 from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
 
-from . import (ats, config, dashboard, describe, filters, followup, google_jobs, history, linkedin_search, liveness,
-               network, parsers, remote_check, store, vc_boards, watchlist)
+from . import (ats, career_sites, config, dashboard, describe, filters, followup, google_jobs, history, linkedin_search,
+               liveness, network, parsers, remote_check, store, vc_boards, watchlist)
 from . import auto_apply, board_review, chrome, run_lock
 from .gmail_imap import CredentialError, GmailIMAP
 
@@ -215,6 +217,40 @@ def cmd_search(args, settings) -> None:
           + (", rate-limited" if c["rate_limited"] else "") + (f", {c['errors']} errors" if c["errors"] else "") + ".")
 
 
+def _career_sites(settings) -> dict:
+    """Jobs still missing a description, searched by title on their company's own Workday site (no LinkedIn reads)."""
+    conn = store.connect(config.project_path(settings["paths"]["db"]))
+    limit = config.load("preferences").get("workday_searches_per_run", career_sites.SEARCHES_PER_RUN)
+    c = career_sites.run(conn, limit=int(limit or 0)) if limit else {"searched": 0}
+    if c["searched"] or c.get("left for next run"):
+        print(career_sites.summary(c))
+    return c
+
+
+def cmd_career_sites(args, settings) -> None:
+    """Each company's own careers site. With no option: search the known Workday sites now."""
+    conn = store.connect(config.project_path(settings["paths"]["db"]))
+    if args.export is not None:
+        rows = career_sites.to_look_up(conn, args.export)
+        Path(args.out).write_text(json.dumps(rows, indent=1, ensure_ascii=False))
+        print(f"Wrote {len(rows)} companies to look up to {args.out}")
+        for r in rows:
+            print(f"{r['jobs']:4}  {r['company']}")
+        return
+    if args.save:
+        with open(args.save) as f:
+            c = career_sites.save(conn, json.load(f))
+        print(f"Careers sites saved: {c['workday']} Workday sites, {c['other']} on other systems, {c['none']} none found"
+              + (f", {c['not answering']} Workday links that didn't answer" if c["not answering"] else "") + ".")
+        if c["search"]:
+            print(career_sites.summary(c["search"]))
+        return
+    learned = career_sites.learn(conn)
+    if learned:
+        print(f"{learned} Workday sites learned from job links.")
+    print(career_sites.summary(career_sites.run(conn, limit=args.limit)))
+
+
 def _linkedin_note(c: dict) -> str:
     return ((f", {c['removed']} removed from LinkedIn" if c.get("removed") else "")
             + (f", {c['gone']} not found" if c.get("gone") else "")
@@ -242,6 +278,8 @@ def _linkedin_descriptions_first(settings) -> dict:
 def cmd_run(args, settings) -> None:
     """The scheduled pipeline up to the point where Claude takes over."""
     cmd_collect(argparse.Namespace(days=args.days, no_label=args.no_label, quiet=True), settings)
+    # Employer sites before LinkedIn: LinkedIn's few reads go to jobs no employer site has.
+    _career_sites(settings)
     first = _linkedin_descriptions_first(settings)
     cmd_search(args, settings)
     watch = config.load("watchlist")
@@ -254,7 +292,8 @@ def cmd_run(args, settings) -> None:
         cmd_vc_boards(args, settings)
     cmd_filter(argparse.Namespace(recheck=False), settings)
     cmd_resolve(args, settings)
-    # The lookup can add pay that was missing from the alert, so re-check the pay floor.
+    _career_sites(settings)     # this run's new jobs, from the searches
+    # The lookups can add pay that was missing from the alert, so re-check the pay floor.
     conn = store.connect(config.project_path(settings["paths"]["db"]))
     filters.run(conn, config.load("preferences"), recheck=True)
     # The closed-job check gets what's left of this run's LinkedIn reads, and none once LinkedIn has said stop.
@@ -1047,6 +1086,13 @@ def main() -> None:
 
     p = sub.add_parser("resolve", help="find candidates on employer job boards (description, pay, apply link)")
     p.set_defaults(func=cmd_resolve)
+
+    p = sub.add_parser("career-sites", help="search companies' own Workday sites for jobs missing a description")
+    p.add_argument("--export", type=int, metavar="N", help="write the N companies whose careers site to look up")
+    p.add_argument("--out", default="data/sites_in.json", help="where --export writes (default data/sites_in.json)")
+    p.add_argument("--save", metavar="FILE", help="save the sites Claude found: [{company, url, system}]")
+    p.add_argument("--limit", type=int, default=career_sites.SEARCHES_PER_RUN, help="max jobs to search")
+    p.set_defaults(func=cmd_career_sites)
 
     p = sub.add_parser("remote-check", help="read city-tagged remote-search listings to see if they're really remote")
     p.add_argument("--limit", type=int, help="max LinkedIn pages to read (default: remote_checks_per_run in preferences)")
