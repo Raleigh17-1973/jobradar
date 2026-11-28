@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from radar import ats, config, dashboard, filters, store, google_jobs, history, network, packet, remote_check, watchlist
-from radar import vc_boards
+from radar import liveness, vc_boards
 from radar.parsers import ParsedJob
 from radar.store import connect, upsert_job
 
@@ -449,6 +449,131 @@ class RemoteCheck(unittest.TestCase):
         self.assertEqual(linkedin.call_count, 1)
         self.assertEqual((counts["from title"], counts["from employer board"], counts["from LinkedIn"]), (1, 1, 1))
         self.assertEqual([status(conn, ids[t])["status"] for t in ids], ["candidate", "filtered", "candidate"])
+
+
+class LinkedInPages(unittest.TestCase):
+    """LinkedIn lets only a few public job pages through at a time, so those reads have to reach today's jobs."""
+    DESC = "Full description of the role and what it needs. " * 20
+
+    def setUp(self):
+        self.conn = connect(":memory:")
+
+    def candidate(self, n, day, board_checked=True, description=None, job_status="candidate"):
+        job_id, _ = upsert_job(self.conn, ParsedJob("linkedin", str(n), f"Program Manager {n}", f"Acme {n}", "Remote"))
+        self.conn.execute("UPDATE jobs SET status = ?, first_seen = ?, ats_checked_at = ?, description = ? WHERE id = ?",
+                          (job_status, f"2026-11-{day:02d}T12:00:00+00:00",
+                           "2026-11-27T00:00:00+00:00" if board_checked else None, description, job_id))
+        self.conn.commit()
+        return job_id
+
+    def signals(self, job_id):
+        return json.loads(self.conn.execute("SELECT signals FROM jobs WHERE id = ?", (job_id,)).fetchone()[0] or "{}")
+
+    def age_checks(self, job_id, hours=21):
+        signals = self.signals(job_id)
+        signals["linkedin_checked_at"] = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        self.conn.execute("UPDATE jobs SET signals = ? WHERE id = ?", (json.dumps(signals), job_id))
+        self.conn.commit()
+
+    def test_newest_first_and_a_dead_page_doesnt_hold_the_line(self):
+        old, new, mid = self.candidate(1, 13), self.candidate(2, 27), self.candidate(3, 20)
+        answers = {"1": ("gone", {"http": 404}), "2": ("open", {"description": self.DESC}), "3": ("error", {"http": 500})}
+        with mock.patch.object(liveness, "check_linkedin", side_effect=lambda j: answers[j]) as read:
+            c = liveness.run_checks(self.conn, limit=5, spacing=0)
+            self.assertEqual([call.args[0] for call in read.call_args_list], ["2", "3", "1"])
+            self.assertEqual((c["described"], c["gone"], c["error"], c["removed"]), (1, 1, 1, 0))
+            # The 404 and the unreadable page wait like any other check, instead of heading the line next run.
+            read.reset_mock()
+            liveness.run_checks(self.conn, limit=5, spacing=0)
+            self.assertEqual(read.call_count, 0)
+            self.assertEqual(status(self.conn, old)["status"], "candidate")
+            self.assertEqual(self.signals(old)["linkedin_gone"], 1)
+            # A second 404 a day later closes it.
+            self.age_checks(old)
+            c = liveness.run_checks(self.conn, limit=5, spacing=0)
+        self.assertEqual(c["removed"], 1)
+        self.assertEqual(tuple(status(self.conn, old)), ("closed", "removed from LinkedIn"))
+        self.assertEqual(status(self.conn, mid)["status"], "candidate")
+
+    def test_a_page_that_comes_back_clears_the_404(self):
+        job = self.candidate(1, 27)
+        with mock.patch.object(liveness, "check_linkedin", return_value=("gone", {"http": 404})):
+            liveness.run_checks(self.conn, limit=5, spacing=0)
+        self.age_checks(job)
+        with mock.patch.object(liveness, "check_linkedin", return_value=("open", {"description": self.DESC})):
+            liveness.run_checks(self.conn, limit=5, spacing=0)
+        self.assertNotIn("linkedin_gone", self.signals(job))
+        self.assertEqual(self.signals(job)["linkedin_status"], "open")
+
+    def test_description_pass_reads_only_jobs_that_need_it(self):
+        wanted = self.candidate(1, 27)
+        self.candidate(2, 27, description=self.DESC)                # the employer board had it
+        self.candidate(3, 27, board_checked=False)                  # not looked up on the boards yet
+        self.candidate(4, 27, job_status="scored")                  # not a candidate
+        with mock.patch.object(liveness, "check_linkedin", return_value=("open", {"description": self.DESC})) as read:
+            c = liveness.run_checks(self.conn, limit=5, spacing=0, missing_only=True)
+        self.assertEqual([call.args[0] for call in read.call_args_list], ["1"])
+        self.assertEqual((c["checked"], c["described"]), (1, 1))
+        self.assertGreaterEqual(len(self.conn.execute("SELECT description FROM jobs WHERE id = ?", (wanted,)).fetchone()[0]), 500)
+
+    def test_stops_at_a_rate_limit_or_no_network_without_marking_jobs(self):
+        jobs = [self.candidate(n, 27) for n in (1, 2, 3)]
+        for answer in (("rate_limited", {"http": 999}), ("unreachable", {})):
+            with mock.patch.object(liveness, "check_linkedin", return_value=answer) as read:
+                c = liveness.run_checks(self.conn, limit=5, spacing=0)
+            self.assertEqual((read.call_count, c["checked"]), (1, 1))
+            self.assertFalse(any("linkedin_checked_at" in self.signals(j) for j in jobs))
+
+    def test_http_codes(self):
+        import urllib.error
+        def fails_with(code):
+            return mock.patch.object(liveness.urllib.request, "urlopen",
+                                     side_effect=urllib.error.HTTPError("https://x", code, "x", {}, None))
+        for code, want in ((404, "gone"), (429, "rate_limited"), (999, "rate_limited"), (500, "error")):
+            with fails_with(code):
+                self.assertEqual(liveness.check_linkedin("1")[0], want, code)
+        with mock.patch.object(liveness.urllib.request, "urlopen", side_effect=urllib.error.URLError("offline")):
+            self.assertEqual(liveness.check_linkedin("1")[0], "unreachable")
+
+    def test_remote_check_waits_on_a_404_then_closes_it(self):
+        job, _ = upsert_job(self.conn, ParsedJob("linkedin", "7", "Senior Program Manager", "Acme", "Austin, TX",
+                                                 signals={"outside_search_area": ["Austin, TX"],
+                                                          "linkedin_listed": "2099-01-01"}))
+        filters.run(self.conn, PREFS)
+        with mock.patch.object(ats, "run"), \
+             mock.patch.object(remote_check.liveness, "check_linkedin", return_value=("gone", {"http": 404})) as read:
+            remote_check.run(self.conn, limit=5, spacing=0)
+            self.assertEqual(status(self.conn, job)["status"], "filtered")
+            c = remote_check.run(self.conn, limit=5, spacing=0)
+            self.assertEqual((read.call_count, c["waiting"]), (1, 1))
+            self.age_checks(job)
+            c = remote_check.run(self.conn, limit=5, spacing=0)
+        self.assertEqual((read.call_count, c["closed"]), (2, 1))
+        self.assertEqual(tuple(status(self.conn, job)), ("closed", "removed from LinkedIn"))
+
+    def test_run_reads_descriptions_before_the_searches(self):
+        from radar import __main__ as main
+        order = []
+        prefs = {"linkedin_checks_per_run": 30, "linkedin_descriptions_first": 25}
+        loads = lambda name: prefs if name == "preferences" else {}
+        for first, want_left in (({"checked": 25, "rate_limited": 0}, 5), ({"checked": 1, "rate_limited": 1}, 0)):
+            order.clear()
+            with mock.patch.multiple(main,
+                                     cmd_collect=lambda *a: order.append("collect"),
+                                     _linkedin_descriptions_first=lambda s: order.append("descriptions") or first,
+                                     cmd_search=lambda *a: order.append("search"),
+                                     cmd_filter=lambda *a: None, cmd_resolve=lambda *a: None,
+                                     cmd_verify=lambda a, s: order.append(("verify", a.limit)),
+                                     _close_duplicates=lambda c: None), \
+                 mock.patch.object(main.config, "load", side_effect=loads), \
+                 mock.patch.object(main.config, "load_optional", side_effect=loads), \
+                 mock.patch.object(main.config, "project_path", return_value=":memory:"), \
+                 mock.patch.object(main.describe, "run", return_value={"described": 0, "closed": 0}), \
+                 mock.patch.object(main.describe, "missing", return_value=0), \
+                 mock.patch.object(main.network, "match_jobs"), \
+                 mock.patch("builtins.print"):
+                main.cmd_run(mock.Mock(days=1, no_label=True), {"paths": {"db": "x"}})
+            self.assertEqual(order, ["collect", "descriptions", "search", ("verify", want_left)])
 
 
 class HistoryMatch(unittest.TestCase):

@@ -58,23 +58,21 @@ section, go on to section 2 and say "dashboard not read: no database tool" in th
 
 ## 3. Collect new jobs
 `./jr run`, with the Bash timeout set to 600000 ms (the searches alone can take several minutes). This:
-- collects new alert emails and runs the LinkedIn searches in `config/settings.yaml` (newest first, posted since
-  each search last ran), then filters them all. Remote-search listings in some
-  other city start out filtered as "remote not checked yet".
+- collects new alert emails
+- reads LinkedIn's public page for jobs that already passed your filters but still have no description (newest
+  first, up to `linkedin_descriptions_first` in preferences.yaml). LinkedIn lets only a few pages through at a time,
+  so these get its first reads
+- runs the LinkedIn searches in `config/settings.yaml` (newest first, posted since each search last ran), then
+  filters them all. Remote-search listings in some other city start out filtered as "remote not checked yet".
 - reads the company watchlist's own job boards (config/watchlist.yaml) every few hours once it's enabled, keeping
   fresh postings in your target titles; they come with the full description, so they go straight to scoring
 - looks each job up on employer job boards
-- checks LinkedIn's public page for closed jobs, a few per run
+- checks LinkedIn's public page for closed jobs with the LinkedIn reads left, and closes jobs LinkedIn has removed
+  (two "not found" answers a day apart)
 - drops anything posted more than 14 days ago
 
 If it prints a WARNING about misread listings, include that line in the summary.
 Then run `./jr history-save` with no file, so new jobs are matched against your history.
-
-Then `./jr remote-check`, also with the Bash timeout set to 600000 ms. It reads those city-tagged listings to see if
-they're really remote: the title, then the employer's job board, then up to `remote_checks_per_run` LinkedIn pages
-(newest first, about 10 seconds apart). Remote ones become candidates. On-site or hybrid ones stay filtered, and so
-do remote jobs limited to other states (e.g. "remote, but only for people living in Ohio"). Keep its last line for
-the summary.
 
 ## 3c. Google for Jobs (in Chrome, every few hours)
 1. Run `./jr google-due`. If it prints NOT DUE, skip to step 3a.
@@ -94,6 +92,12 @@ For jobs still missing one (`./jr export --status candidate,scored,queued,maybe 
 2. Otherwise, WebSearch for the posting on the employer's own site or applicant system. Never use aggregators or LinkedIn.
 3. Write `[{id, apply_url, description, source, note}]` to `data/postings_out.json`.
 4. Run `./jr save-postings data/postings_out.json`, then `./jr describe --linkedin-limit 25 --spacing 10`.
+5. Then `./jr remote-check`, with the Bash timeout set to 600000 ms. It comes after the description steps, so it
+   gets the LinkedIn reads that are left. It reads the city-tagged listings from step 3 to see if they're really
+   remote: the title, then the employer's job board, then up to `remote_checks_per_run` LinkedIn pages (newest
+   first, about 10 seconds apart). Remote ones become candidates. On-site or hybrid ones stay filtered, and so do
+   remote jobs limited to other states (e.g. "remote, but only for people living in Ohio"). Keep its last line for
+   the summary.
 
 Jobs are only scored from their full description. A job still without one waits, unscored, and is retried next run until it ages out.
 

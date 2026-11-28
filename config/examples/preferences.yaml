@@ -19,6 +19,9 @@ max_posting_age_days: 14
 # LinkedIn rate-limits this page hard, so only a few checks fit in each run.
 linkedin_status_check: true
 linkedin_checks_per_run: 30
+# Before the searches, read this many LinkedIn pages for jobs that passed your filters but have no description yet.
+# They come out of linkedin_checks_per_run, and the closed-job check gets what's left. 0 turns this off.
+linkedin_descriptions_first: 25
 # Remote searches also list jobs tagged with a city (e.g. "Cleveland, OH" for a remote role). Each one's posting is
 # read to see if it's really remote: employer job boards first (free), then up to this many LinkedIn pages per run.
 remote_checks_per_run: 40              # about 8 minutes at 10 seconds apart
