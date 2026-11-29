@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from . import describe
+from . import describe, filters
 from .ats import USER_AGENT, Posting, _pay_in_text, best_match
 from .store import _COMPANY_SUFFIXES, _norm, now
 
@@ -149,31 +149,40 @@ def sites(conn: sqlite3.Connection) -> Dict[str, List[str]]:
     return dict(out)
 
 
-def _stuck(conn: sqlite3.Connection, max_age_days: int = MAX_AGE_DAYS) -> List[sqlite3.Row]:
-    """Open jobs still without a description, newest first."""
+def _stuck(conn: sqlite3.Connection, max_age_days: int = MAX_AGE_DAYS,
+           fit: Optional[filters.TitleFit] = None) -> List[sqlite3.Row]:
+    """Open jobs still without a description: the best title fits first (filters.TitleFit), newest first within
+    each level."""
     since = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
-    return conn.execute(f"SELECT id, company, title, signals, salary_max, salary_min FROM jobs WHERE {_OPEN} "
-                        "AND length(COALESCE(description, '')) < ? AND first_seen >= ? "
-                        "ORDER BY first_seen DESC, id DESC", (describe.MIN_DESCRIPTION, since)).fetchall()
+    fit = fit or filters.title_fit()
+    rows = conn.execute(f"SELECT id, company, title, signals, salary_max, salary_min, first_seen FROM jobs "
+                        f"WHERE {_OPEN} AND length(COALESCE(description, '')) < ? AND first_seen >= ?",
+                        (describe.MIN_DESCRIPTION, since)).fetchall()
+    return sorted(rows, key=lambda r: (fit(r["title"]), r["first_seen"], r["id"]), reverse=True)
 
 
 def to_look_up(conn: sqlite3.Connection, limit: int) -> List[dict]:
-    """The companies with the most jobs still missing a description whose careers site isn't known yet, for Claude
-    to find with a web search. (A company with a board in ats.py rarely shows up here: its jobs get matched there.
+    """The companies whose waiting jobs fit your target titles best, among those whose careers site isn't known yet,
+    for Claude to find with a web search. Each job counts by its TitleFit level (0 to 3), so a company with a few
+    program roles goes before one with many engineering roles. (A company with a board in ats.py rarely shows up here: its jobs get matched there.
     Its guessed names can hit another company's board, so that isn't a reason to leave a company out.)"""
     conn.executescript(TABLE)
     recent = (datetime.now(timezone.utc) - timedelta(days=NONE_FOUND_DAYS)).isoformat()
     known = {r[0] for r in conn.execute("SELECT company_key FROM career_sites WHERE found = 1 OR checked_at > ?", (recent,))}
     groups: Dict[str, dict] = {}
-    for r in _stuck(conn):
+    weight: Dict[str, int] = defaultdict(int)
+    fit = filters.title_fit()
+    for r in _stuck(conn, fit=fit):
         key = company_key(r["company"])
         if not key or key in known:
             continue
         g = groups.setdefault(key, {"company": r["company"], "jobs": 0, "titles": []})
         g["jobs"] += 1
+        weight[key] += fit(r["title"])[0]
         if len(g["titles"]) < 2:
             g["titles"].append(r["title"])
-    return sorted(groups.values(), key=lambda g: -g["jobs"])[:limit]
+    order = sorted(groups, key=lambda k: (-weight[k], -groups[k]["jobs"]))
+    return [groups[k] for k in order[:limit]]
 
 
 def save(conn: sqlite3.Connection, items: Iterable[dict]) -> Dict[str, object]:
@@ -261,8 +270,8 @@ def _search_host(jobs: List[Tuple[sqlite3.Row, List[str]]], spacing: float) -> L
 
 def run(conn: sqlite3.Connection, limit: int = SEARCHES_PER_RUN, companies: Optional[List[str]] = None,
         force: bool = False, spacing: float = SPACING_SECONDS) -> Dict[str, int]:
-    """Searches the known Workday sites for open jobs still missing a description, newest first. One worker per
-    Workday host, so each site sees one call at a time."""
+    """Searches the known Workday sites for open jobs still missing a description, the best title fits first, then
+    newest. One worker per Workday host, so each site sees one call at a time."""
     learn(conn)
     known = sites(conn)
     counts = {"searched": 0, "described": 0, "closed": 0, "not listed": 0, "left for next run": 0,

@@ -204,6 +204,16 @@ class ExportForClaude(unittest.TestCase):
         got = self.export(self.db, self.out, missing_descriptions=True, limit=10)
         self.assertEqual(sorted(got), sorted(self.new))
 
+    def test_missing_descriptions_puts_the_best_title_fits_first(self):
+        conn = connect(str(self.db))
+        conn.execute("UPDATE jobs SET title = 'Senior AI Engineer', first_seen = '2026-11-28T00:00:00+00:00' "
+                     "WHERE id = ?", (self.new[0],))
+        conn.execute("UPDATE jobs SET first_seen = '2026-11-20T00:00:00+00:00' WHERE id IN (?, ?, ?)", tuple(self.new[1:]))
+        conn.commit()
+        conn.close()
+        got = self.export(self.db, self.out, missing_descriptions=True, limit=10)
+        self.assertEqual(got[-1], self.new[0])          # newest, but the weakest fit
+
     def test_unresearched_looks_past_researched_jobs(self):
         conn = connect(str(self.db))
         brief = json.dumps({"why": "x", "researched_at": "2026-11-20T00:00:00+00:00"})
@@ -215,6 +225,26 @@ class ExportForClaude(unittest.TestCase):
         conn.close()
         got = self.export(self.db, self.out, status="scored", verdict="apply", unresearched=True)
         self.assertEqual(got, [self.old])
+
+
+class TitleFit(unittest.TestCase):
+    """Which jobs get the few description reads first: titles closest to target_titles (config/examples)."""
+
+    def test_levels(self):
+        fit = filters.title_fit()
+        for title, want in [("Technical Program Manager", (3, 0)), ("Senior Program Manager, AI", (3, 1)),
+                            ("Head of Strategy", (2, 1)), ("Strategy Manager", (1, 0)),
+                            ("Senior AI Engineer", (0, 1)), ("AI Solutions Architect", (0, 0)),
+                            ("Solution Architect, Program Management", (1, 0))]:
+            self.assertEqual(fit(title), want, title)
+
+    def test_a_job_family_your_targets_use_counts_and_chief_of_staff_keeps_its_words(self):
+        fit = filters.TitleFit({"target_titles": ["Staff Engineer", "Chief of Staff"],
+                                "seniority_keywords": ["senior", "staff", "chief"]})
+        self.assertEqual(fit("Senior Engineer, Platform"), (3, 1))
+        self.assertEqual(fit("Chief of Staff to the CEO"), (3, 1))
+        self.assertEqual(fit("Staff Accountant"), (0, 1))
+        self.assertEqual(filters.TitleFit({})("Program Manager"), (1, 0))
 
 
 class SamePostingElsewhere(unittest.TestCase):
@@ -458,8 +488,9 @@ class LinkedInPages(unittest.TestCase):
     def setUp(self):
         self.conn = connect(":memory:")
 
-    def candidate(self, n, day, board_checked=True, description=None, job_status="candidate"):
-        job_id, _ = upsert_job(self.conn, ParsedJob("linkedin", str(n), f"Program Manager {n}", f"Acme {n}", "Remote"))
+    def candidate(self, n, day, board_checked=True, description=None, job_status="candidate", title=None):
+        job_id, _ = upsert_job(self.conn, ParsedJob("linkedin", str(n), title or f"Program Manager {n}", f"Acme {n}",
+                                                    "Remote"))
         self.conn.execute("UPDATE jobs SET status = ?, first_seen = ?, ats_checked_at = ?, description = ? WHERE id = ?",
                           (job_status, f"2026-11-{day:02d}T12:00:00+00:00",
                            "2026-11-27T00:00:00+00:00" if board_checked else None, description, job_id))
@@ -494,6 +525,15 @@ class LinkedInPages(unittest.TestCase):
         self.assertEqual(c["removed"], 1)
         self.assertEqual(tuple(status(self.conn, old)), ("closed", "removed from LinkedIn"))
         self.assertEqual(status(self.conn, mid)["status"], "candidate")
+
+    def test_best_title_fits_get_the_reads_first(self):
+        self.candidate(1, 27, title="Senior AI Engineer")
+        self.candidate(2, 20, title="Senior Program Manager")
+        self.candidate(3, 25, title="Head of Strategy")
+        self.candidate(4, 26, title="Director, Program Management")
+        with mock.patch.object(liveness, "check_linkedin", return_value=("open", {"description": self.DESC})) as read:
+            liveness.run_checks(self.conn, limit=5, spacing=0, missing_only=True)
+        self.assertEqual([call.args[0] for call in read.call_args_list], ["4", "2", "3", "1"])
 
     def test_a_page_that_comes_back_clears_the_404(self):
         job = self.candidate(1, 27)
@@ -665,6 +705,20 @@ class CareerSites(unittest.TestCase):
         self.assertEqual(search.call_count, 2)          # Initech's two waiting jobs, searched right away
         self.assertEqual(career_sites.sites(self.conn), {"initech": ["https://initech.wd1.myworkdayjobs.com/Initech"]})
         self.assertEqual(career_sites.to_look_up(self.conn, 5), [])
+
+    def test_best_title_fits_go_first(self):
+        self.job(1, apply_url=f"{self.SITE}/job/x/Old_R1", job_status="applied")
+        self.job(2, title="Senior AI Engineer", day=27)
+        self.job(3, title="Senior Program Manager", day=20)
+        with mock.patch.object(career_sites, "search", return_value=("ok", [])) as search:
+            c = career_sites.run(self.conn, limit=1, spacing=0)
+        self.assertEqual(search.call_args.args[1], "Senior Program Manager")
+        self.assertEqual(c["left for next run"], 1)
+        # The lookup goes to the company whose waiting jobs fit best, not the one with the most.
+        for n in (4, 5, 6):
+            self.job(n, company="Initech", title=f"Senior AI Engineer {n}")
+        self.job(7, company="Globex", title="Program Manager, Operations")
+        self.assertEqual([w["company"] for w in career_sites.to_look_up(self.conn, 5)], ["Globex", "Initech"])
 
     def test_pay_with_cents_or_in_usd(self):
         self.assertEqual(ats._pay_in_text("ranges from $176,600.00 to $294,300.00."), (176600, 294300))

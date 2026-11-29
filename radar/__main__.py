@@ -578,8 +578,15 @@ def cmd_export(args, settings) -> None:
     if args.described_only:
         where += " AND LENGTH(COALESCE(description, '')) >= ?"
         params = params + [describe.MIN_DESCRIPTION]
-    rows = conn.execute(f"SELECT * FROM jobs WHERE {where} ORDER BY COALESCE(score, 0) DESC, first_seen DESC LIMIT ?",
-                        params + [args.limit]).fetchall()
+    if args.missing_descriptions:
+        # The jobs to look up by hand: the best title fits first, then the newest (filters.TitleFit).
+        fit = filters.title_fit()
+        rows = sorted(conn.execute(f"SELECT * FROM jobs WHERE {where}", params).fetchall(),
+                      key=lambda r: (r["score"] or 0, fit(r["title"]), r["first_seen"], r["id"]),
+                      reverse=True)[:args.limit]
+    else:
+        rows = conn.execute(f"SELECT * FROM jobs WHERE {where} ORDER BY COALESCE(score, 0) DESC, first_seen DESC "
+                            "LIMIT ?", params + [args.limit]).fetchall()
     out = []
     for r in rows:
         signals = json.loads(r["signals"] or "{}")

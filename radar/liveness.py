@@ -18,6 +18,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Tuple
 
+from . import filters
 from .store import now, rescore_when_described
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
@@ -82,8 +83,9 @@ def mark_gone(signals: dict) -> bool:
 def run_checks(conn: sqlite3.Connection, limit: int = 40, spacing: int = SPACING_SECONDS,
                patient: bool = False, missing_only: bool = False) -> Dict[str, int]:
     """Check new candidates first (so closed jobs never get scored), then jobs still missing a
-    description (any verdict, so a title-only Skip gets a real read), then the shortlist by score. Newest first
-    within each group, so today's jobs aren't stuck behind a backlog that will age out anyway.
+    description (any verdict, so a title-only Skip gets a real read), then the shortlist by score. Within each
+    group the titles closest to your target titles go first (filters.TitleFit), then the newest, so LinkedIn's few
+    reads go to the jobs you'd most likely apply to, and today's aren't stuck behind a backlog that will age out.
 
     Each check also saves the job's description when we don't have one. `missing_only` reads only candidates that
     still need a description and have had their employer-board lookup: the first pass of each run, which gets
@@ -96,11 +98,14 @@ def run_checks(conn: sqlite3.Connection, limit: int = 40, spacing: int = SPACING
              if missing_only else
              "(j.status = 'candidate' OR (j.status IN ('scored', 'queued', 'maybe') "
              "AND (j.verdict IN ('apply', 'maybe') OR length(COALESCE(j.description, '')) < 500)))")
+    fit = filters.title_fit()
     rows = conn.execute(
-        "SELECT j.id, j.status, j.signals, s.source_job_id, length(COALESCE(j.description, '')) AS dlen "
+        "SELECT j.id, j.status, j.signals, j.title, j.score, j.first_seen, s.source_job_id, "
+        "length(COALESCE(j.description, '')) AS dlen "
         f"FROM jobs j JOIN sightings s ON s.job_id = j.id WHERE s.source = 'linkedin' AND {where} "
-        "GROUP BY j.id ORDER BY (j.status = 'candidate') DESC, (dlen < 500) DESC, COALESCE(j.score, 0) DESC, "
-        "j.first_seen DESC, j.id DESC").fetchall()
+        "GROUP BY j.id").fetchall()
+    rows.sort(key=lambda r: (r["status"] == "candidate", r["dlen"] < 500, r["score"] or 0, fit(r["title"]),
+                             r["first_seen"], r["id"]), reverse=True)
     counts = {"open": 0, "closed": 0, "gone": 0, "removed": 0, "error": 0, "rate_limited": 0, "unreachable": 0,
               "described": 0, "checked": 0}
     checked = strikes = 0
