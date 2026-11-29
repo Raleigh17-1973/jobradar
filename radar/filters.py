@@ -86,6 +86,60 @@ class Rules:
         return None
 
 
+_STOP = {"of", "and", "the", "to", "for", "in", "a", "an", "&"}
+# Job families a title can be built around. One that none of your target titles use marks a different kind of job
+# (an AI engineer when you want AI program roles), so it's read last.
+_ROLE_WORDS = ("engineer", "developer", "architect", "scientist", "researcher", "designer", "recruiter",
+               "accountant", "attorney", "nurse", "technician", "account executive", "sales")
+
+
+def _tokens(text: str) -> set:
+    words = re.findall(r"[a-z0-9]+", _plain(text or ""))
+    return {w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in words} - _STOP
+
+
+class TitleFit:
+    """How close a title is to your target titles, so the few description reads each run go to the best fits first.
+    It only orders jobs; it never drops one. Higher is better:
+      3  has the words of one of your target_titles (seniority words aside), e.g. "Technical Program Manager"
+      2  a leadership title (seniority_keywords or project_titles_need_one_of), e.g. "Director, Strategy"
+      1  neither, e.g. "Strategy Manager"
+      0  built around a job family none of your target titles use, e.g. "Senior AI Engineer"
+    A target title's words next to such a family ("Solution Architect, AI Transformation") count as 2 or 1. The
+    second number says whether the title has a seniority word, which breaks ties within a level.
+    """
+
+    def __init__(self, prefs: dict):
+        levels = [w for w in (prefs.get("seniority_keywords") or []) + (prefs.get("project_titles_need_one_of") or [])
+                  if w and str(w).strip()]
+        self.levels = _word_patterns(levels)
+        level_words = set().union(*(_tokens(w) for w in levels)) if levels else set()
+        self.targets = []
+        for t in prefs.get("target_titles") or []:
+            words = _tokens(t)
+            core = words - level_words
+            # "Chief of Staff" is all seniority words, so it keeps them.
+            self.targets.append(core if core else words)
+        target_text = " " + " ".join(_plain(t) for t in prefs.get("target_titles") or []) + " "
+        self.foreign = _word_patterns([w for w in _ROLE_WORDS if not re.search(r"\b" + w + r"s?\b", target_text)])
+
+    def __call__(self, title: str) -> tuple:
+        plain, words = _plain(title or ""), _tokens(title)
+        senior = int(any(p.search(plain) for p in self.levels))
+        target = any(core and core <= words for core in self.targets)
+        foreign = any(p.search(plain) for p in self.foreign)
+        if target and not foreign:
+            return (3, senior)
+        if foreign and not target:
+            return (0, senior)
+        return (2 if senior else 1, senior)
+
+
+def title_fit(prefs: Optional[dict] = None) -> TitleFit:
+    """TitleFit for your preferences.yaml (or the given prefs)."""
+    return TitleFit(prefs if prefs is not None else config.load_optional("preferences"))
+
+
 def run(conn: sqlite3.Connection, prefs: dict, recheck: bool = False) -> Counter:
     """Filter new jobs (or, with recheck, every job not yet scored). Returns counts by outcome."""
     rules = Rules(prefs)

@@ -60,9 +60,9 @@ section, go on to section 2 and say "dashboard not read: no database tool" in th
 `./jr run`, with the Bash timeout set to 600000 ms (the searches alone can take several minutes). This:
 - collects new alert emails
 - searches each company's own Workday careers site, where Job Radar knows it, for jobs still missing a description
-  (by title, newest first). A match gives the full posting and the direct apply link without reading LinkedIn
-- reads LinkedIn's public page for jobs that already passed your filters but still have no description (newest
-  first, up to `linkedin_descriptions_first` in preferences.yaml). LinkedIn lets only a few pages through at a time,
+  (by title; the titles closest to `target_titles` first, then the newest). A match gives the full posting and the direct apply link without reading LinkedIn
+- reads LinkedIn's public page for jobs that already passed your filters but still have no description (closest
+  to `target_titles` first, then newest, up to `linkedin_descriptions_first` in preferences.yaml). LinkedIn lets only a few pages through at a time,
   so these get its first reads
 - runs the LinkedIn searches in `config/settings.yaml` (newest first, posted since each search last ran), then
   filters them all. Remote-search listings in some other city start out filtered as "remote not checked yet".
@@ -91,7 +91,7 @@ Then run `./jr history-save` with no file, so new jobs are matched against your 
 `./jr run` already fetched descriptions from employer job boards, Workday careers sites, employer pages and a few
 LinkedIn public pages.
 
-First, find careers sites for the companies with the most jobs still waiting, one company at a time. Each company
+First, find careers sites for the companies whose waiting jobs best fit the target titles, one company at a time. Each company
 is looked up only once, so this costs a search per company, not per job.
 1. Run `./jr career-sites --export 8 --out data/sites_in.json`. It lists up to 8 companies whose careers site isn't
    known yet, with how many jobs each has waiting. If it wrote 0 companies, skip to step 4.
@@ -107,7 +107,7 @@ is looked up only once, so this costs a search per company, not per job.
    company's waiting jobs right away. A company without one isn't looked up again for a month. Keep its last line for
    the summary.
 
-Then, for jobs still missing one (`./jr export --status candidate,scored,queued,maybe --missing-descriptions --limit 25 --out data/missing_desc.json`), up to 25 per run, newest first:
+Then, for jobs still missing one (`./jr export --status candidate,scored,queued,maybe --missing-descriptions --limit 25 --out data/missing_desc.json`), up to 25 per run, the best title fits first:
 4. If a link is an Indeed URL with `jk=<key>`, get the text with the Indeed connector's `get_job_details` (job_id = the key).
 5. Otherwise, WebSearch for the posting on the employer's own site or applicant system. Never use aggregators or LinkedIn.
 6. Write `[{id, apply_url, description, source, note}]` to `data/postings_out.json`.
