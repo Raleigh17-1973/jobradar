@@ -160,8 +160,10 @@ hand and read its summary.
 
 **One run at a time.** The task starts a new run every hour even if the last one is still going, and the first run
 of the day can take more than an hour. So each run first takes a lock (`./jr run-start`). If the last run isn't done,
-the new one waits for it, then gives up after about 45 minutes, and the next hour's run catches up. A lock left by a
-run that stopped without releasing it clears itself after 3 hours. To clear it sooner, delete `data/run.lock`.
+the new one waits for it, then gives up after about 45 minutes, and the next hour's run catches up. A run can stop
+without releasing the lock, for example when it hits a usage limit. The lock records the run's Claude Code session,
+so the next run takes it over once that session and its `./jr` commands have been quiet for 30 minutes. A lock
+without a session to watch clears itself after 3 hours. To clear one sooner, delete `data/run.lock`.
 
 **Approvals.** A scheduled run has no one to click Allow, so anything that asks for approval stalls it. The repo's
 `.claude/settings.json` pre-approves what the runs need: Job Radar's own commands (`./jr`), writing in `data/` and

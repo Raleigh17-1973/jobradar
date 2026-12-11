@@ -1355,6 +1355,7 @@ def main() -> None:
         return cmd_doctor(args, None)
     if args.func is not cmd_init and not have_settings:
         sys.exit(f"No {config.CONFIG_DIR / 'settings.yaml'} yet. Run ./jr init first (see README).")
+    run_lock.keep_alive()   # a command of the scheduled run holding the lock keeps that run looking alive
     try:
         args.func(args, {} if args.func is cmd_init else config.load("settings"))
     except CredentialError as e:

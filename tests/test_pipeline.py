@@ -11,6 +11,7 @@ os.environ["JOBRADAR_CONFIG_DIR"] = str(Path(__file__).resolve().parent.parent /
 import json
 from datetime import datetime, timedelta, timezone
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -1428,9 +1429,25 @@ class RunLock(unittest.TestCase):
         self.rl = run_lock
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
-        patcher = mock.patch.object(run_lock, "_lock_path", return_value=Path(self.dir.name) / "run.lock")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.lock = Path(self.dir.name) / "run.lock"
+        for patcher in (mock.patch.object(run_lock, "_lock_path", return_value=self.lock),
+                        mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.dir.name})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        os.environ.pop(run_lock.SESSION_ENV, None)   # unwatched unless a test says otherwise
+
+    def session(self, session_id):
+        """Run as this Claude Code session, with a transcript the lock can watch."""
+        transcript = Path(self.dir.name) / "projects" / "-some-project" / f"{session_id}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text("{}\n")
+        os.environ[self.rl.SESSION_ENV] = session_id
+        return transcript
+
+    def age(self, *paths, minutes):
+        when = time.time() - minutes * 60
+        for p in paths:
+            os.utime(p, (when, when))
 
     def token(self, message):
         self.assertTrue(message.startswith("STARTED "))
@@ -1467,6 +1484,57 @@ class RunLock(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("stopped without releasing it", message)
         self.assertEqual(self.rl.done(self.token(message)), "Released the run lock.")
+
+    def test_a_watched_run_that_went_quiet_is_taken_over_after_half_an_hour(self):
+        transcript = self.session("dead-run-0001")
+        first = self.token(self.rl.start(wait_minutes=0)[1])
+        self.assertEqual(json.loads(self.lock.read_text())["transcript"], str(transcript))
+        self.session("next-run-0002")
+        now = datetime.now(timezone.utc)
+        ok, message = self.rl.start(wait_minutes=0, now=lambda: now + timedelta(minutes=self.rl.QUIET_MINUTES - 2))
+        self.assertFalse(ok)
+        self.assertIn("last active 28 minutes ago", message)
+        ok, message = self.rl.start(wait_minutes=0, now=lambda: now + timedelta(minutes=self.rl.QUIET_MINUTES + 1))
+        self.assertTrue(ok)
+        self.assertIn("no sign of life for 31 minutes", message)
+        self.assertIn("Not released", self.rl.done(first))
+
+    def test_a_watched_run_that_is_still_busy_keeps_the_lock_however_long_it_runs(self):
+        transcript = self.session("long-run-0001")
+        self.rl.start(wait_minutes=0)
+        self.session("next-run-0002")
+        hours_later = self.rl.STALE_MINUTES + 60
+        self.age(transcript, minutes=-(hours_later - 1))   # it was still writing a minute before the check
+        later = datetime.now(timezone.utc) + timedelta(minutes=hours_later)
+        ok, message = self.rl.start(wait_minutes=0, now=lambda: later)
+        self.assertFalse(ok)
+        self.assertTrue(message.startswith("WAITING"))
+        self.assertIn("last active 1 minute ago", message)
+
+    def test_a_background_command_of_the_run_keeps_it_alive(self):
+        transcript = self.session("busy-run-0001")
+        first = self.token(self.rl.start(wait_minutes=0)[1])
+        lock = json.loads(self.lock.read_text())      # the run started 45 minutes ago and its session has been
+        lock["started"] = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat(timespec="seconds")
+        self.lock.write_text(json.dumps(lock))         # waiting on ./jr run in the background ever since
+        self.age(transcript, self.lock, minutes=45)
+        self.assertTrue(self.rl.keep_alive(interval=3600))
+        self.session("next-run-0002")
+        self.assertFalse(self.rl.keep_alive(interval=3600))   # another session's command doesn't touch it
+        ok, message = self.rl.start(wait_minutes=0)
+        self.assertFalse(ok)
+        self.assertIn("45 minutes so far, last active 0 minutes ago", message)
+        self.age(self.lock, minutes=45)                # without the touch it would have been taken over
+        self.assertTrue(self.rl.start(wait_minutes=0)[0])
+        self.assertIn("Not released", self.rl.done(first))
+
+    def test_keep_alive_never_recreates_a_released_lock(self):
+        self.session("run-0001")
+        first = self.token(self.rl.start(wait_minutes=0)[1])
+        self.assertTrue(self.rl.keep_alive(interval=3600))
+        self.assertEqual(self.rl.done(first), "Released the run lock.")
+        self.assertFalse(self.rl.keep_alive(interval=3600))
+        self.assertFalse(self.lock.exists())
 
 
 class ClaimCheckNumbers(unittest.TestCase):
