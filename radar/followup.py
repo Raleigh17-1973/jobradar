@@ -180,7 +180,7 @@ def followups_due(conn: sqlite3.Connection, limit: int = PER_RUN) -> List[dict]:
         age = _days_since(r["applied_at"]) or 0
         if s.get("follow_up") or not (FOLLOW_UP_AFTER_DAYS <= age <= FOLLOW_UP_WINDOW_DAYS):
             continue
-        if outcome_of(r) not in (None, "applied"):
+        if outcome_of(r) not in (None, "applied") or s.get("outcome"):
             continue
         b = _brief(r)
         folder = _folder(r)
