@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS sightings (
 );
 
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
+CREATE INDEX IF NOT EXISTS sightings_job ON sightings(job_id);   -- the dashboard export looks up each job's links
 
 -- Messages you send Claude from the dashboard, and the replies (radar/messages.py).
 CREATE TABLE IF NOT EXISTS messages (
@@ -150,6 +151,21 @@ _TITLE_DISTINCT = frozenset(
     "designer strategist advisor technical tpm pm pmo program project product contract contractor temp temporary "
     "part".split())
 _TITLE_EXTRA_MAX = 4
+_TITLE_SAME_WORD = {"tech": "technology", "technologies": "technology", "mgmt": "management", "ops": "operations",
+                    "programs": "program", "projects": "project", "initiatives": "initiative"}
+
+# ---------- a job you applied to, re-listed under a reworded title ----------
+# Google re-lists one req under drifting titles and names: "Director, Strategic PMO (Enterprise Technology)" came
+# back as "Strategic PMO Director, Enterprise Tech & AI; Remote" under a misspelled company name, with no link and
+# a rewritten description, so neither the posting id nor the text test could catch it. Against a job you've
+# applied to, the same employer and the same title words are enough, with abbreviations spelled out and "AI" the one
+# word a board may add. A copy with its own applicant-system id, or its own page on a site the applied job uses, is
+# another req and stays.
+_TITLE_BOARD_ADDS = frozenset({"ai"})
+_TITLE_MIN_WORDS = 3   # "Program Manager" alone names many jobs at a large employer
+_COMPANY_TAIL = frozenset("technologies technology tech group holdings labs systems solutions software services cpa"
+                          .split())
+_JOB_BOARD_KEYS = ("linkedin:",)   # a board gives each repost a new listing id, so a different one proves nothing
 
 
 def posting_key(url: Optional[str]) -> Optional[str]:
@@ -220,7 +236,8 @@ def _keep_rank(r: sqlite3.Row) -> float:
 
 
 def _title_words(title: str) -> set:
-    return set(_title_key(html.unescape(title or "")).split()) - _TITLE_FILLER
+    words = set(_title_key(html.unescape(title or "")).split()) - _TITLE_FILLER
+    return {_TITLE_SAME_WORD.get(w, w) for w in words}
 
 
 def _same_title(a: sqlite3.Row, b: sqlite3.Row) -> bool:
@@ -272,6 +289,59 @@ def _same_text_repeats(rows: dict) -> List[Tuple[int, int]]:
     return repeats
 
 
+def _company_core(name: Optional[str]) -> List[str]:
+    """"NorthWind CPA" and "Northwind Technologies, Inc." both come down to ["northwind"]."""
+    words = _norm(_COMPANY_SUFFIXES.sub("", name or "")).split()
+    while len(words) > 1 and words[-1] in _COMPANY_TAIL:
+        words.pop()
+    return words
+
+
+def _same_employer(a: List[str], b: List[str]) -> bool:
+    """One name is the other plus words on the end ("Contoso" / "Contoso Health"), never another first word."""
+    short, long = sorted((a, b), key=len)
+    return bool(short) and long[:len(short)] == short
+
+
+def _reworded_title(a: sqlite3.Row, b: sqlite3.Row) -> bool:
+    ta, tb = _title_words(a["title"]), _title_words(b["title"])
+    small, big = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+    if len(small) < _TITLE_MIN_WORDS or not small <= big:
+        return False
+    names = set(_norm(f"{a['company'] or ''} {b['company'] or ''}").split())
+    return big - small - names <= _TITLE_BOARD_ADDS
+
+
+def _another_posting(mine: set, theirs: set) -> bool:
+    """These links show a different req: another id in the same applicant system, or another page on the same site."""
+    if mine & theirs:
+        return False
+
+    def split(keys):
+        systems = {k.rsplit(":", 1)[0] for k in keys if not k.startswith(("page:",) + _JOB_BOARD_KEYS)}
+        hosts = {k[len("page:"):].split("/", 1)[0] for k in keys if k.startswith("page:")}
+        return systems, hosts
+
+    (my_systems, my_hosts), (their_systems, their_hosts) = split(mine), split(theirs)
+    return bool(my_systems & their_systems or my_hosts & their_hosts)
+
+
+def _applied_title_repeats(rows: dict, keys: dict) -> List[Tuple[int, int]]:
+    """(repeat id, applied id) for open jobs that re-list a job you applied to under a reworded title."""
+    applied = sorted((r for r in rows.values() if r["applied_at"]), key=lambda r: (r["applied_at"], r["id"]))
+    cores = {r["id"]: _company_core(r["company"]) for r in rows.values()}
+    repeats = []
+    for job_id in sorted(rows):
+        r = rows[job_id]
+        if r["status"] not in _OPEN or r["applied_at"]:
+            continue
+        match = next((a for a in applied if _same_employer(cores[job_id], cores[a["id"]]) and _reworded_title(r, a)
+                      and not _another_posting(keys.get(job_id, set()), keys.get(a["id"], set()))), None)
+        if match is not None:
+            repeats.append((job_id, match["id"]))
+    return repeats
+
+
 def close_as_repeat(conn: sqlite3.Connection, r: sqlite3.Row, keep: int) -> None:
     signals = {**json.loads(r["signals"] or "{}"), "duplicate_of": keep}
     conn.execute("UPDATE jobs SET status = 'closed', filter_reason = ?, signals = ? WHERE id = ?",
@@ -283,7 +353,8 @@ def mark_duplicates(conn: sqlite3.Connection) -> List[Tuple[int, int]]:
     """Close every open job that repeats another job's posting under a different company name or title.
 
     Same posting: the same applicant-system posting id in the apply link or a sighting's link, the same apply
-    link and title, or near-identical description text with a matching title (see _same_text_repeats). The copy
+    link and title, near-identical description text with a matching title (see _same_text_repeats), or the same
+    employer and title words as a job you applied to (see _applied_title_repeats). The copy
     furthest along stays (applied, packet, queue, Maybe, your Skip; oldest on a tie). The others close with
     filter_reason "duplicate of job N", which no dashboard click reopens, and their sightings move to the kept
     job. Applied and skipped copies are left as they are. Returns (duplicate id, kept id) pairs.
@@ -334,6 +405,10 @@ def mark_duplicates(conn: sqlite3.Connection) -> List[Tuple[int, int]]:
             pairs.append((r["id"], keep))
     closed = {dup for dup, _ in pairs}
     for dup, keep in _same_text_repeats({job_id: r for job_id, r in rows.items() if job_id not in closed}):
+        close_as_repeat(conn, rows[dup], keep)
+        pairs.append((dup, keep))
+    closed = {dup for dup, _ in pairs}
+    for dup, keep in _applied_title_repeats({job_id: r for job_id, r in rows.items() if job_id not in closed}, keys):
         close_as_repeat(conn, rows[dup], keep)
         pairs.append((dup, keep))
     return pairs

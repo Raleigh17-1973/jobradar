@@ -376,6 +376,66 @@ class SameTextNoLink(unittest.TestCase):
         self.assertEqual(status(self.conn, business)["status"], "scored")
 
 
+class RewordedRepostOfAppliedJob(unittest.TestCase):
+    """Google re-lists a req you applied to under drifting titles and names, with no link and rewritten text."""
+    WORKDAY = "https://northwind.wd12.myworkdayjobs.com/Careers/job/US---Texas/Director--Strategic-PMO_R0012345"
+
+    def setUp(self):
+        self.conn = connect(":memory:")
+
+    def add(self, n, company, title, status="scored", apply_url=None, applied_at=None):
+        job_id, _ = upsert_job(self.conn, ParsedJob("google", str(n), title, company, "Remote"))
+        self.conn.execute("UPDATE jobs SET status = ?, apply_url = ?, applied_at = ? WHERE id = ?",
+                          (status, apply_url, applied_at, job_id))
+        return job_id
+
+    def applied(self, company="Northwind Technologies", title="Director, Strategic PMO (Enterprise Technology)",
+                apply_url=WORKDAY):
+        return self.add(1, company, title, status="applied", apply_url=apply_url, applied_at="2026-11-02T15:00:00+00:00")
+
+    def test_reworded_copies_under_other_names_close_into_the_application(self):
+        applied = self.applied()
+        tech_ai = self.add(2, "NorthWind CPA", "Strategic PMO Director, Enterprise Tech & AI; Remote")
+        careers = self.add(3, "Northwind", "Director, Strategic PMO – Enterprise Tech",
+                           apply_url="https://careers.northwind.com/jobs/director-strategic-pmo-enterprise-technology-1a2b3c4d")
+        queued = self.add(4, "Northwind", "[Remote] Director, Strategic PMO (Enterprise Technology)", status="queued")
+        self.assertEqual(store.mark_duplicates(self.conn), [(tech_ai, applied), (careers, applied), (queued, applied)])
+        self.assertEqual(tuple(status(self.conn, tech_ai)), ("closed", f"duplicate of job {applied}"))
+        self.assertEqual(store.mark_duplicates(self.conn), [])
+
+    def test_another_role_level_or_employer_stays_open(self):
+        self.applied()
+        self.add(2, "Northwind", "Director, Strategic PMO & Enterprise AI Programs")           # program, no technology
+        self.add(3, "Northwind", "Senior Director, Strategic PMO (Enterprise Technology)")     # another level
+        self.add(4, "Northwind", "Director, Strategic PMO (Enterprise Technology), Austin")    # a place isn't a board word
+        self.add(5, "Northgate Partners", "Director, Strategic PMO (Enterprise Technology)")
+        self.applied(company="Contoso Bank", title="Director, Program Management Office", apply_url=None)
+        self.add(6, "Contoso Airlines", "Director, Program Management Office")
+        self.assertEqual(store.mark_duplicates(self.conn), [])
+
+    def test_extra_role_words_or_a_short_title_stay_open(self):
+        self.add(1, "Fabrikam", "Program Manager, Operations (Remote)", status="applied", applied_at="2026-11-03")
+        self.add(2, "Fabrikam", "Program Manager, Strategy & Operations (Remote)")
+        self.add(3, "Globex", "Program Manager", status="applied", applied_at="2026-11-04")
+        self.add(4, "Globex", "Program Manager, AI")
+        self.assertEqual(store.mark_duplicates(self.conn), [])
+
+    def test_its_own_req_on_the_same_system_or_site_stays_open(self):
+        self.applied()
+        self.add(2, "Northwind", "Director, Strategic PMO (Enterprise Technology)",
+                 apply_url=self.WORKDAY.replace("R0012345", "R0012999"))
+        site = "https://jobs.acme.com/careers/"
+        self.add(3, "Acme", "Senior Manager, Enterprise PMO", status="applied", apply_url=site + "1001",
+                 applied_at="2026-11-05")
+        self.add(4, "Acme Group", "Senior Manager, Enterprise PMO", apply_url=site + "2002")
+        self.assertEqual(store.mark_duplicates(self.conn), [])
+
+    def test_only_an_application_anchors_it(self):
+        self.add(1, "Northwind", "Director, Strategic PMO (Enterprise Technology)", status="queued")
+        self.add(2, "NorthWind CPA", "Strategic PMO Director, Enterprise Tech & AI; Remote")
+        self.assertEqual(store.mark_duplicates(self.conn), [])
+
+
 class PacketDecisions(unittest.TestCase):
     BUILT = "2026-11-04T15:00:00+00:00"
 
