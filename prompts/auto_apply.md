@@ -41,10 +41,12 @@ STOP, go to step 3. For the job:
 **a. Read** the job's `answers.md` and `context.json` in its `folder`, plus `config/profile.yaml` (all of
 `reusable_answers`).
 
-**b. PDFs.** If `pdfs` is false, run `./jr packet-build <id>` with a 300000 ms Bash timeout. It opens Word to make
-the PDFs and checks the page counts.
-- If it hasn't finished in that time, run `./jr apply-hold <id> --reason "PDF build stuck"` with details saying a
-  macOS permission prompt for Word is the likely cause. Then go to step 3: every build would hang the same way.
+**b. PDFs.** If `pdfs` is false, run `./jr packet-build <id>` with a 300000 ms Bash timeout. Since Nov 25, 2026 it
+converts with headless LibreOffice (/Applications/LibreOffice.app), which needs no permission prompts and takes about
+15 seconds; it falls back to Word only if LibreOffice is missing. It checks the page counts.
+- If it hasn't finished in that time, run `./jr apply-hold <id> --reason "PDF build stuck"` with details saying
+  whether /Applications/LibreOffice.app exists (if it's missing, Word's macOS permission prompt is the likely cause).
+  Then go to step 3: every build would hang the same way.
 - If it reports problems you can't fix from the sources, hold the job with reason "packet problems" and the problems
   as details.
 

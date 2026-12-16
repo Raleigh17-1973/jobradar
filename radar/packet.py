@@ -237,7 +237,50 @@ def _hfs(path: Path) -> str:
 WORD_STAGING = Path.home() / "Library/Containers/com.microsoft.Word/Data/Documents/JobRadarExport"
 
 
+# LibreOffice converts headless with no macOS permission prompts (Word's container access kept prompting and
+# hanging unattended runs). Calibri maps to Carlito, which has the same metrics, so line breaks and page counts
+# match Word's export. Installed Nov 25, 2026; Word stays as the fallback when LibreOffice isn't installed.
+SOFFICE_CANDIDATES = (Path("/Applications/LibreOffice.app/Contents/MacOS/soffice"), Path("/usr/bin/soffice"),
+                      Path("/usr/local/bin/soffice"))
+
+
+def _soffice() -> Optional[Path]:
+    import shutil
+    for p in SOFFICE_CANDIDATES:
+        if p.exists():
+            return p
+    found = shutil.which("soffice") or shutil.which("libreoffice")
+    return Path(found) if found else None
+
+
+def _to_pdf_libreoffice(soffice: Path, docx: Path) -> Path:
+    """Headless LibreOffice export. A throwaway profile per call keeps concurrent runs from colliding."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="jr-lo-") as tmp:
+        out = Path(tmp) / "out"
+        out.mkdir()
+        subprocess.run([str(soffice), "--headless", "--norestore", "--nologo", "--nodefault",
+                        f"-env:UserInstallation=file://{tmp}/profile", "--convert-to", "pdf",
+                        "--outdir", str(out), str(docx)],
+                       check=True, capture_output=True, text=True, timeout=180)
+        made = out / (docx.stem + ".pdf")
+        if not made.exists():
+            raise RuntimeError(f"LibreOffice made no PDF for {docx.name}")
+        pdf = docx.with_suffix(".pdf")
+        import shutil
+        shutil.move(str(made), pdf)
+    return pdf
+
+
 def to_pdf(docx: Path) -> Path:
+    """Export to PDF with LibreOffice when installed (no prompts); otherwise through Microsoft Word."""
+    soffice = _soffice()
+    if soffice:
+        return _to_pdf_libreoffice(soffice, docx)
+    return _to_pdf_word(docx)
+
+
+def _to_pdf_word(docx: Path) -> Path:
     """Export through Microsoft Word, touching only the document it opens."""
     import shutil
     WORD_STAGING.mkdir(parents=True, exist_ok=True)
