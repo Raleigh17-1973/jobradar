@@ -347,7 +347,9 @@ def cmd_save_postings(args, settings) -> None:
             conn.execute("UPDATE jobs SET signals = ? WHERE id = ?", (json.dumps(signals, sort_keys=True), it["id"]))
     conn.commit()
     _close_duplicates(conn)
-    print(f"Saved {urls} employer URLs and {texts} descriptions. Run ./jr describe to fetch the new URLs.")
+    blocked = filters.drop_blocked_links(conn, config.load_optional("preferences"))
+    print(f"Saved {urls} employer URLs and {texts} descriptions. Run ./jr describe to fetch the new URLs."
+          + (f" {blocked} dropped: apply link goes to a blocked site." if blocked else ""))
 
 
 def _job_row(conn, job_id: int):
@@ -639,7 +641,9 @@ def cmd_save_scores(args, settings) -> None:
         counts[it["verdict"]] += 1
     conn.commit()
     _close_duplicates(conn)
-    print(f"Saved {sum(counts.values())} scores: " + ", ".join(f"{n} {v}" for v, n in counts.most_common()))
+    blocked = filters.drop_blocked_links(conn, config.load_optional("preferences"))
+    print(f"Saved {sum(counts.values())} scores: " + ", ".join(f"{n} {v}" for v, n in counts.most_common())
+          + (f". {blocked} dropped: apply link goes to a blocked site" if blocked else ""))
 
 
 def cmd_dashboard_export(args, settings) -> None:

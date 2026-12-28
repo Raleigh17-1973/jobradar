@@ -86,6 +86,13 @@ domain_edges:
 
 exclude_companies: []   # companies you never want to see (they still show on the dashboard's Filtered out tab)
 
+# Postings that hide who the employer is, and apply links that go to résumé-collection sites instead of an
+# employer. Their posts are dropped (they still show on the dashboard's Filtered out tab).
+hidden_employer_names:
+  - Confidential        # also catches "Confidential Employer", "Confidential Careers" and the like
+blocked_apply_domains:
+  - amberrole.com
+
 # Recruiting firms and job aggregators that repost other companies' jobs. Their posts are dropped.
 staffing_agencies:
   - Ladders

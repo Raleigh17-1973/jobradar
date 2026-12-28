@@ -74,6 +74,52 @@ class OutsideSearchArea(unittest.TestCase):
         self.assertEqual(status(self.conn, job_id)["status"], "candidate")
 
 
+class BlockedPostings(unittest.TestCase):
+    PREFS = {**PREFS, "hidden_employer_names": ["Confidential"], "blocked_apply_domains": ["amberrole.com"]}
+
+    def setUp(self):
+        self.conn = connect(":memory:")
+
+    def add(self, company, apply_url=None, n=[0]):
+        n[0] += 1
+        job_id, _ = upsert_job(self.conn, ParsedJob("linkedin", str(n[0]), "Senior Program Manager", company, "Remote"))
+        if apply_url:
+            self.conn.execute("UPDATE jobs SET apply_url = ? WHERE id = ?", (apply_url, job_id))
+        return job_id
+
+    def test_hidden_employer_names_catch_variants_but_not_lookalikes(self):
+        hidden = [self.add("Confidential"), self.add("Confidential Employer"), self.add("confidential")]
+        kept = self.add("ConfidentialMind")
+        filters.run(self.conn, self.PREFS)
+        for job_id in hidden:
+            self.assertEqual(tuple(status(self.conn, job_id)), ("filtered", "employer name hidden"))
+        self.assertEqual(status(self.conn, kept)["status"], "candidate")
+
+    def test_blocked_apply_domains_read_through_linkedins_wrapper(self):
+        wrapped = ("https://www.linkedin.com/safety/go/?url=https%3A%2F%2Famberrole%2Ecom%2Fjobs%2Fsenior-program-manager-2"
+                   "&urlhash=SF9q")
+        dropped = [self.add("Umbrella HR", "https://amberrole.com/jobs/x"), self.add("Acme", "https://jobs.amberrole.com/x"),
+                   self.add("Initech", wrapped)]
+        kept = [self.add("Globex", "https://notamberrole.com/x"), self.add("Hooli", "https://job-boards.greenhouse.io/hooli/1")]
+        filters.run(self.conn, self.PREFS)
+        for job_id in dropped:
+            self.assertEqual(tuple(status(self.conn, job_id)),
+                             ("filtered", "apply link goes to amberrole.com, not an employer"))
+        for job_id in kept:
+            self.assertEqual(status(self.conn, job_id)["status"], "candidate")
+
+    def test_a_link_found_after_filtering_drops_the_job_unless_you_brought_it_back(self):
+        late, restored = self.add("Acme"), self.add("Initech")
+        filters.run(self.conn, self.PREFS)
+        self.conn.execute("UPDATE jobs SET status = 'scored', apply_url = 'https://amberrole.com/jobs/x'")
+        self.conn.execute("UPDATE jobs SET signals = json_set(signals, '$.restored_by_you', json('true')) WHERE id = ?",
+                          (restored,))
+        self.assertEqual(filters.drop_blocked_links(self.conn, self.PREFS), 1)
+        self.assertEqual(tuple(status(self.conn, late)), ("filtered", "apply link goes to amberrole.com, not an employer"))
+        self.assertEqual(status(self.conn, restored)["status"], "scored")
+        self.assertEqual(filters.drop_blocked_links(self.conn, PREFS), 0)   # no blocked sites, nothing changes
+
+
 class BringBack(unittest.TestCase):
     def test_restored_job_skips_the_rules(self):
         conn = connect(":memory:")

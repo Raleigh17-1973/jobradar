@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import urllib.parse
 from collections import Counter
 from typing import List, Optional
 
@@ -38,6 +39,9 @@ class Rules:
         self.min_hourly = prefs.get("contract_min_hourly_remote") or 0
         self.blocked = {_norm(c): "staffing firm or aggregator" for c in prefs.get("staffing_agencies", [])}
         self.blocked.update({_norm(c): "company you excluded" for c in prefs.get("exclude_companies", [])})
+        self.blocked.update({_norm(c): "employer name hidden" for c in prefs.get("hidden_employer_names", [])})
+        self.blocked_domains = [str(d).lower().strip().lstrip(".") for d in prefs.get("blocked_apply_domains") or []
+                                if d and str(d).strip()]
 
     def reason_to_drop(self, job: sqlite3.Row) -> Optional[str]:
         title = _plain(job["title"])
@@ -45,6 +49,10 @@ class Rules:
         for name, why in self.blocked.items():
             if company == name or company.startswith(name + " "):
                 return why
+        # The watchlist checks titles before any apply link exists, so a job may not carry one.
+        link = self.blocked_link(job["apply_url"] if "apply_url" in job.keys() else None)
+        if link:
+            return link
         for word, pattern in self.exclude:
             if pattern.search(title):
                 return f"title says '{word}'"
@@ -55,6 +63,19 @@ class Rules:
         signals = json.loads(job["signals"] or "{}")
         # Location goes last: it can cost a posting read (remote_check.py), the rules above cost nothing.
         return self._pay_or_type(job, signals) or self._location(signals)
+
+    def blocked_link(self, url: Optional[str]) -> Optional[str]:
+        """An apply link on one of blocked_apply_domains goes to a résumé-collection site, not an employer.
+        LinkedIn's outbound wrapper (linkedin.com/safety/go/?url=...) is read through to the real link."""
+        parts = urllib.parse.urlsplit(url or "")
+        host = (parts.hostname or "").lower()
+        if host.endswith("linkedin.com") and parts.path.startswith("/safety/go"):
+            inner = urllib.parse.parse_qs(parts.query).get("url", [""])[0]
+            host = (urllib.parse.urlsplit(inner).hostname or "").lower()
+        for domain in self.blocked_domains:
+            if host == domain or host.endswith("." + domain):
+                return f"apply link goes to {domain}, not an employer"
+        return None
 
     def _pay_or_type(self, job: sqlite3.Row, signals: dict) -> Optional[str]:
         # Contracts are judged on the hourly rate (stored annualized at 2080 hours), not the salary floor.
@@ -138,6 +159,26 @@ class TitleFit:
 def title_fit(prefs: Optional[dict] = None) -> TitleFit:
     """TitleFit for your preferences.yaml (or the given prefs)."""
     return TitleFit(prefs if prefs is not None else config.load_optional("preferences"))
+
+
+def drop_blocked_links(conn: sqlite3.Connection, prefs: dict) -> int:
+    """The filter runs before most apply links are known. One that turns up later (a posting search, scoring)
+    and goes to a blocked_apply_domains site drops its job the same way. Jobs you brought back stay."""
+    rules = Rules(prefs)
+    if not rules.blocked_domains:
+        return 0
+    dropped = 0
+    for job in conn.execute("SELECT id, apply_url, signals FROM jobs WHERE status IN ('new', 'candidate', 'scored') "
+                            "AND apply_url IS NOT NULL").fetchall():
+        signals = json.loads(job["signals"] or "{}")
+        if signals.get("restored_by_you") or signals.get("kept_by_review"):
+            continue
+        reason = rules.blocked_link(job["apply_url"])
+        if reason:
+            conn.execute("UPDATE jobs SET status = 'filtered', filter_reason = ? WHERE id = ?", (reason, job["id"]))
+            dropped += 1
+    conn.commit()
+    return dropped
 
 
 def run(conn: sqlite3.Connection, prefs: dict, recheck: bool = False) -> Counter:
