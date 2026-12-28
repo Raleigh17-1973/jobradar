@@ -116,8 +116,8 @@ def collect(conn: sqlite3.Connection, gm, days: int) -> int:
         received = parsedate_to_datetime(m["Date"]).isoformat() if m["Date"] else None
         conn.execute("INSERT OR IGNORE INTO history_emails (gm_msgid, sender, subject, received_at, excerpt) "
                      "VALUES (?, ?, ?, ?, ?)", (msg.gm_msgid, f"{name} <{addr}>", m["Subject"] or "", received, _excerpt(m)))
+        conn.commit()       # before the next email is fetched, so other runs can write meanwhile
         added += 1
-    conn.commit()
     return added
 
 

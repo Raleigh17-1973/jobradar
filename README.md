@@ -214,6 +214,23 @@ When Claude needs a fact your truth file doesn't have, it asks with an Approve b
 itself. Chat can't apply, send anything, enter passwords or codes, delete anything or commit; it tells you when
 something needs you in Claude Code.
 
+### 7d. The fast check and the extras task (optional)
+Postings on a company's own board show up there first, and the hourly run can spend half an hour reading LinkedIn and
+Google before it scores anything. These two tasks get strong jobs to you sooner:
+- **The fast check** reads the boards in `config/watchlist.yaml`, scores every job that already has its description,
+  updates the dashboard and sends the alert. It skips LinkedIn and Google, and can run while an hourly run is going:
+  each job is claimed before it's scored, so no job is scored twice. Set `fast_check: enabled: true` in
+  `config/settings.yaml` and schedule it on weekdays (for example `10,40 7-17 * * 1-5`) with this prompt:
+  "Run the Job Radar fast check: follow `<JOBRADAR>/prompts/fast_run.md` exactly, working in `<JOBRADAR>`."
+- **The extras task** takes the Google sweep, follow-ups and interview prep out of the hourly run. Set
+  `extras_task: true` and schedule it every few hours (for example `50 6-21/3 * * *`) with this prompt:
+  "Run the Job Radar extras task: follow `<JOBRADAR>/prompts/extras.md` exactly, working in `<JOBRADAR>`."
+
+With `packets_ahead: enabled: true`, runs also write the packet for your strongest new jobs before you decide, so an
+Apply click only waits for the form. `unread_backlog_alert` in `config/preferences.yaml` adds a line to the phone
+alert, once a day, when more than that many jobs have waited over a day unread. More runs use more of your Claude
+usage; a fast check with nothing new stops after a few steps.
+
 ### 8. Day to day
 - **Dashboard:** click Apply, Maybe or Skip. The next run picks up your clicks and builds packets for your
   Apply picks.
@@ -257,6 +274,7 @@ go in `config/my_rules.md`, which wins where it differs.
 | `packet.md`, `package_rules.md` | Résumé, cover letter and answers. |
 | `apply.md` | Filling an application in Chrome when you ask. |
 | `auto_apply.md`, `apply_tips.md` | The optional apply task, and form tips by applicant system. |
+| `fast_run.md`, `extras.md` | The optional fast check and extras task. |
 | `followup.md`, `interview_prep.md` | Follow-ups, referral asks and interview briefs. |
 | `google_jobs.md` | The Google for Jobs sweep. |
 | `chat.md`, `chat_task.md` | Dashboard chat, and the prompt for its scheduled task. |

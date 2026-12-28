@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup
 
@@ -77,7 +77,12 @@ def _annual(lo, hi, interval: str = "year") -> Tuple[Optional[int], Optional[int
 
 # ---------- one fetcher per applicant system ----------
 
-def greenhouse(slug: str) -> Optional[List[Posting]]:
+# Turning a posting's HTML into text is the slow part of reading a big board. A caller that only wants some titles
+# passes `want`, and the rest come back without their text.
+Want = Optional[Callable[[str], bool]]
+
+
+def greenhouse(slug: str, want: Want = None) -> Optional[List[Posting]]:
     data = _get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true&pay_transparency=true")
     if not data or not data.get("jobs"):
         return None
@@ -86,12 +91,12 @@ def greenhouse(slug: str) -> Optional[List[Posting]]:
         pay = (j.get("pay_input_ranges") or [{}])[0]
         lo, hi = pay.get("min_cents"), pay.get("max_cents")
         out.append(Posting("greenhouse", j["title"], j["absolute_url"], (j.get("location") or {}).get("name", ""),
-                           _text(j.get("content", "")), lo // 100 if lo else None, hi // 100 if hi else None,
+                           _text(j.get("content", "")) if not want or want(j["title"]) else "", lo // 100 if lo else None, hi // 100 if hi else None,
                            j.get("first_published") or j.get("updated_at")))
     return out
 
 
-def lever(slug: str) -> Optional[List[Posting]]:
+def lever(slug: str, want: Want = None) -> Optional[List[Posting]]:
     data = _get_json(f"https://api.lever.co/v0/postings/{slug}?mode=json")
     if not isinstance(data, list) or not data:
         return None
@@ -101,7 +106,7 @@ def lever(slug: str) -> Optional[List[Posting]]:
         lo, hi = _annual(sr.get("min"), sr.get("max"), sr.get("interval", "year"))
         body = "\n\n".join([j.get("descriptionPlain", "")] +
                            [f"{l.get('text', '')}\n{_text(l.get('content', ''))}" for l in j.get("lists", [])] +
-                           [j.get("additionalPlain", "")])
+                           [j.get("additionalPlain", "")]) if not want or want(j["text"]) else ""
         created = j.get("createdAt")
         out.append(Posting("lever", j["text"], j.get("hostedUrl", ""), (j.get("categories") or {}).get("location", ""),
                            body.strip(), lo, hi,
@@ -124,12 +129,19 @@ def ashby(slug: str) -> Optional[List[Posting]]:
     return out
 
 
+def _smartrecruiters_place(loc: dict) -> str:
+    """'Remote, Atlanta, GA, United States': the city alone hid that a job is remote."""
+    place = loc.get("fullLocation") or loc.get("city") or ""
+    return ", ".join(x for x in ("Remote" if loc.get("remote") else "", place) if x)
+
+
 def smartrecruiters(slug: str) -> Optional[List[Posting]]:
+    """The 100 newest postings (the list comes newest first)."""
     data = _get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100")
     if not data or not data.get("content"):
         return None
     return [Posting("smartrecruiters", j["name"], f"https://jobs.smartrecruiters.com/{slug}/{j['id']}",
-                    (j.get("location") or {}).get("city", ""), posted_at=j.get("releasedDate"),
+                    _smartrecruiters_place(j.get("location") or {}), posted_at=j.get("releasedDate"),
                     description=j.get("ref", ""))  # full text fetched only for a match (see _complete)
             for j in data["content"]]
 
@@ -388,6 +400,8 @@ def run(conn: sqlite3.Connection, ids: Optional[List[int]] = None,
     counts = {"checked": len(jobs), "matched": 0, "board_but_no_title_match": 0}
     searched = 0
     for job in jobs:
+        # The lookups below can take a second each. Saving first keeps the database free for other runs meanwhile.
+        conn.commit()
         postings = [p for slug in slug_guesses(job["company"]) for ats in SWEEP
                     for p in (fetched.get((ats, slug)) or [])]
         match = best_match(job["title"], postings) if postings else None

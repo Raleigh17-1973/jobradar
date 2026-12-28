@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from urllib.parse import quote
 
-from . import config
+from . import config, fast
 from .config import ROOT
 from .store import now
 
@@ -488,6 +488,13 @@ def alerts(conn: sqlite3.Connection, mark: bool = True) -> Optional[str]:
         parts.append("Interview prep ready: " + ", ".join(dict.fromkeys(preps)))
     if drafts:
         parts.append(f"{len(drafts)} follow-up/referral note{'s' if len(drafts) > 1 else ''} to send")
+    # At most once a day, and again on a later day only while it's still too high.
+    today = datetime.now().strftime("%Y-%m-%d")
+    limit = config.load_optional("preferences").get("unread_backlog_alert")
+    unread = fast.backlog(conn, config.load_optional("preferences").get("max_posting_age_days", 14)) if limit else 0
+    behind = bool(limit) and unread >= limit and state.get("backlog_day") != today
+    if behind:
+        parts.append(f"{unread} jobs that passed your filters have waited over a day unread")
     if not parts:
         return None
     message = "Job Radar: " + ". ".join(parts) + "."
@@ -499,5 +506,7 @@ def alerts(conn: sqlite3.Connection, mark: bool = True) -> Optional[str]:
         messages.alert_count(conn, mark=True)
         conn.commit()
         state["apps"] = sorted(seen_apps)[-500:]
+        if behind:
+            state["backlog_day"] = today
         ALERT_STATE.write_text(json.dumps(state))
     return message

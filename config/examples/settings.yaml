@@ -79,6 +79,23 @@ auto_apply:
   max_per_run: 4     # applications per run at most
   minutes: 45        # starts no new application after this many minutes, so runs don't overlap
 
+# The fast check (prompts/fast_run.md, its own scheduled task): between hourly runs, reads the watched companies' own
+# boards, scores every job that already has its description, updates the dashboard and sends the alert. No LinkedIn.
+fast_check:
+  enabled: false
+  score_limit: 15    # jobs scored in one check at most, the best title fits first
+
+# The extras task (prompts/extras.md, its own scheduled task) does the Google sweep, follow-ups and interview prep, so
+# the hourly run doesn't hold up new jobs for them. Off: the hourly run does them.
+extras_task: false
+
+# Write the packet for your strongest new jobs before you decide, so an Apply click only waits for the form.
+packets_ahead:
+  enabled: false
+  min_score: 80
+  per_run: 2
+  max_age_days: 4    # older postings wait for your click
+
 # Job Radar Chrome (radar/chrome.py): a separate Chrome profile with a fixed debugging port, for the Chrome DevTools
 # tools. Your main Chrome asks you to Allow every new DevTools connection; this one doesn't, so unattended runs
 # work. While it's open any program on this Mac can control it, so keep email, banking and other personal

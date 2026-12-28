@@ -220,7 +220,7 @@ class ExportForClaude(unittest.TestCase):
         from argparse import Namespace
         from radar import __main__ as cli
         args = dict(status="candidate", verdict=None, ids=None, limit=2, unresearched=False, missing_descriptions=False,
-                    described_only=False, descriptions=False, desc_chars=4000, out=str(out))
+                    described_only=False, descriptions=False, desc_chars=4000, claim=False, out=str(out))
         args.update(opts)
         cli.cmd_export(Namespace(**args), {"paths": {"db": str(db)}})
         return [j["id"] for j in json.loads(out.read_text())]
@@ -1525,6 +1525,224 @@ class AutoApply(unittest.TestCase):
         text = self.aa.end(self.conn)
         self.assertIn(f"1 submitted: {sent['company']} ({sent['id']})", text)
         self.assertIn(f"1 left for you: {left['company']} ({left['id']}): 2 questions for you", text)
+
+
+class FastCheck(unittest.TestCase):
+    """The fast check runs beside the hourly run: no job is scored or written up twice, and a packet written ahead
+    leaves the decision with you."""
+    TEXT = "Lead the program office. " * 40
+    ON = {"fast_check": {"enabled": True}, "packets_ahead": {"enabled": True}}
+
+    def setUp(self):
+        from radar import claims, fast
+        self.claims, self.fast = claims, fast
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.db = Path(self.dir.name, "jobs.db")
+        self.conn = connect(str(self.db))
+        history.connect_schema(self.conn)
+        lock = mock.patch.object(fast, "_lock_path", return_value=Path(self.dir.name, "fast.lock"))
+        lock.start()
+        self.addCleanup(lock.stop)
+        self.n = 0
+
+    def add(self, status="scored", score=85, verdict="apply", days=0, text=TEXT, **signals):
+        self.n += 1
+        job_id, _ = upsert_job(self.conn, ParsedJob("board", str(self.n), f"Director, PMO {self.n}", f"Acme {self.n}", "Remote"))
+        when = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        self.conn.execute("UPDATE jobs SET status = ?, score = ?, verdict = ?, description = ?, posted_at = ?, first_seen = ?, "
+                          "signals = ? WHERE id = ?", (status, score, verdict, text, when, when, json.dumps(signals), job_id))
+        self.conn.commit()
+        return job_id
+
+    def test_off_until_turned_on_and_one_at_a_time(self):
+        self.assertIn("is off", self.fast.start({})[1])
+        at = datetime(2027, 1, 4, 15, 0, tzinfo=timezone.utc)
+        self.assertTrue(self.fast.start(self.ON, at)[0])
+        self.assertFalse(self.fast.start(self.ON, at + timedelta(minutes=30))[0])
+        self.assertTrue(self.fast.start(self.ON, at + timedelta(minutes=46))[0])      # the first one stopped
+        self.fast.done()
+        self.assertTrue(self.fast.start(self.ON, at + timedelta(minutes=47))[0])
+
+    def test_a_claimed_job_is_left_to_the_session_that_has_it(self):
+        a, b = self.add(status="candidate"), self.add(status="candidate")
+        self.assertEqual(self.claims.take(self.conn, "score", [a], by="hourly"), [a])
+        self.assertEqual(self.claims.take(self.conn, "score", [a, b], by="fast"), [b])
+        self.assertEqual(self.claims.take(self.conn, "score", [a], by="hourly"), [a])   # your own claim is no obstacle
+        self.assertEqual(self.claims.take(self.conn, "packet", [a], by="fast"), [a])    # another kind of work
+        self.conn.execute("UPDATE claims SET at = '2026-01-01T00:00:00+00:00'")
+        self.assertEqual(self.claims.take(self.conn, "score", [a], by="fast"), [a])     # a lapsed claim
+
+    def test_an_export_leaves_out_what_another_run_is_scoring(self):
+        from argparse import Namespace
+        from radar import __main__ as cli
+        a, b = self.add(status="candidate", score=None), self.add(status="candidate", score=None)
+        out = Path(self.dir.name, "out.json")
+        args = Namespace(status="candidate", verdict=None, ids=None, limit=30, unresearched=False, missing_descriptions=False,
+                         described_only=True, descriptions=False, desc_chars=4000, claim=True, out=str(out))
+        got = []
+        for session in ("hourly-session", "fast-session"):
+            with mock.patch.object(self.claims, "me", return_value=session):
+                cli.cmd_export(args, {"paths": {"db": str(self.db)}})
+            got.append(sorted(j["id"] for j in json.loads(out.read_text())))
+        self.assertEqual(got, [[a, b], []])
+
+    def test_packets_ahead_takes_strong_fresh_undecided_jobs_once(self):
+        good, old = self.add(score=88), self.add(score=95, days=6)
+        self.add(score=79)
+        self.add(score=90, verdict="maybe")
+        self.add(score=91, status="skipped")
+        self.add(score=92, packet={"folder": "applications/x"})
+        self.add(score=93, history={"same_role": "applied Nov 3"})
+        busy = self.add(score=94)
+        self.claims.take(self.conn, "packet", [busy], by="another session")
+        ids = [r["id"] for r in self.fast.packets_ahead(self.conn, self.ON)]
+        self.assertEqual(ids, [good])
+        self.assertNotIn(old, ids)
+        self.assertEqual(self.fast.packets_ahead(self.conn, {}), [])
+
+    def build(self, job_id, ahead):
+        from argparse import Namespace
+        from radar import __main__ as cli
+        folder = Path(self.dir.name, "applications", "Acme")
+        folder.mkdir(parents=True, exist_ok=True)
+        report = {"pages": None, "ats": None, "problems": [], "files": ["r.docx"], "pdfs": False}
+        with mock.patch.object(packet, "folder_for", return_value=folder), mock.patch.object(packet, "build", return_value=report), \
+                mock.patch.object(packet, "FOLDER_BASE", Path(self.dir.name)):
+            cli.cmd_packet_build(Namespace(job_id=job_id, word_only=True, ahead=ahead), {"paths": {"db": str(self.db)}})
+        return status(self.conn, job_id)["status"]
+
+    def test_a_packet_written_ahead_waits_for_your_click(self):
+        job = self.add()
+        self.assertEqual(self.build(job, ahead=True), "scored")
+        decisions = Path(self.dir.name, "decisions")
+        decisions.mkdir()
+        click = lambda choice: (decisions / f"j{job}.json").write_text(
+            json.dumps({"data": {"decision": choice, "at": store.now(), "job_id": job}}))
+        click("apply")
+        dashboard.apply_decisions(self.conn, decisions)
+        self.assertEqual(status(self.conn, job)["status"], "packet_ready")     # ready at once
+        click("skip")
+        self.conn.execute("UPDATE jobs SET signals = json_set(signals, '$.packet.built_at', '2026-01-01T00:00:00+00:00')")
+        dashboard.apply_decisions(self.conn, decisions)
+        self.assertEqual(status(self.conn, job)["status"], "skipped")
+
+    def test_a_skip_beats_a_packet_written_ahead(self):
+        job = self.add()
+        self.build(job, ahead=True)
+        decisions = Path(self.dir.name, "decisions")
+        decisions.mkdir()
+        (decisions / f"j{job}.json").write_text(json.dumps({"data": {"decision": "skip", "at": "2026-01-01T00:00:00+00:00"}}))
+        dashboard.apply_decisions(self.conn, decisions)
+        self.assertEqual(status(self.conn, job)["status"], "skipped")
+
+    def test_a_click_during_the_writing_still_counts(self):
+        self.assertEqual(self.build(self.add(status="queued"), ahead=True), "packet_ready")
+        self.assertEqual(self.build(self.add(), ahead=False), "packet_ready")   # a packet you asked for in chat
+
+    def test_backlog_counts_jobs_waiting_over_a_day_and_alerts_once_a_day(self):
+        for days in (0, 2, 3, 20):
+            self.add(status="candidate", score=None, days=days, text="")
+        self.assertEqual(self.fast.backlog(self.conn, 14), 2)
+        from radar import followup
+        prefs = {"unread_backlog_alert": 2, "max_posting_age_days": 14}
+        with mock.patch.object(followup, "ALERT_STATE", Path(self.dir.name, "alerts.json")), \
+                mock.patch.object(config, "load_optional", return_value=prefs):
+            self.assertIn("2 jobs that passed your filters have waited over a day unread", followup.alerts(self.conn))
+            self.assertIsNone(followup.alerts(self.conn))
+            prefs["unread_backlog_alert"] = 3
+            Path(self.dir.name, "alerts.json").unlink()
+            self.assertIsNone(followup.alerts(self.conn))
+
+
+class DatabaseStaysFree(unittest.TestCase):
+    """Runs overlap, so no write may stay open while a command waits on the web: that once crashed an hourly run
+    with "database is locked"."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.db = str(Path(self.dir.name, "jobs.db"))
+        self.conn = connect(self.db)
+
+    def other_run_can_write(self, *_, **__):
+        import sqlite3
+        other = sqlite3.connect(self.db, timeout=0)
+        other.execute("INSERT INTO emails (gm_msgid, source) VALUES (?, 'other')", (str(time.monotonic_ns()),))
+        other.commit()
+        other.close()
+        self.free += 1
+
+    def test_during_the_employer_lookup(self):
+        self.free = 0
+        for n in range(3):
+            job_id, _ = upsert_job(self.conn, ParsedJob("linkedin", str(n), "Director, PMO", f"Acme {n}", "Remote"))
+            self.conn.execute("UPDATE jobs SET status = 'candidate' WHERE id = ?", (job_id,))
+        self.conn.commit()
+
+        def find(company, title):
+            self.other_run_can_write()
+            return True, None
+        with mock.patch.dict(ats.FETCHERS, {a: (lambda slug: None) for a in ats.FETCHERS}), \
+                mock.patch.object(ats, "workable_find", side_effect=find), \
+                mock.patch.object(ats.WORKABLE_SEARCH, "gave_up", False):
+            ats.run(self.conn)
+        self.assertEqual(self.free, 3)
+
+    def test_while_the_watchlist_reads_smartrecruiters_text_and_only_once(self):
+        self.free = 0
+        posting = lambda: ats.Posting("smartrecruiters", "Director, Program Management", "https://jobs.smartrecruiters.com/Acme/1",
+                                      "Remote, Atlanta, GA, United States", "https://api.smartrecruiters.com/1",
+                                      posted_at=store.now())
+
+        def detail(url):
+            self.other_run_can_write()
+            return {"jobAd": {"sections": {"a": {"text": "Run the program office. " * 40}}}}
+        cfg = {"companies": [{"name": "Acme", "ats": "smartrecruiters", "slug": "Acme"}]}
+        with mock.patch.dict(ats.FETCHERS, {"smartrecruiters": lambda slug: [posting()]}), \
+                mock.patch.object(ats, "_get_json", side_effect=detail):
+            self.assertEqual(watchlist.run(self.conn, cfg, PREFS)["new"], 1)
+            self.assertEqual(watchlist.run(self.conn, cfg, PREFS)["new"], 0)
+        self.assertEqual(self.free, 1)          # the text is read once, not every half hour
+        row = self.conn.execute("SELECT status, description FROM jobs").fetchone()
+        self.assertEqual(row["status"], "candidate")
+        self.assertIn("program office", row["description"])
+
+    def test_a_recheck_reads_your_home_area_once_and_keeps_newer_statuses(self):
+        import sqlite3
+        conn = self.conn
+        rules = {"title_keywords_include": ["program manager"]}
+        for i in range(5):
+            conn.execute("INSERT INTO jobs (id, company, title, status, signals, first_seen, dedupe_key) VALUES (?, ?, ?, 'filtered', '{}', '2026-01-01', ?)",
+                         (i + 1, f"Acme {i}", "Program Manager" if i < 4 else "Chef", f"k{i}"))
+        conn.commit()
+        real = filters.Rules.reason_to_drop
+
+        def scored_meanwhile(self_, job):
+            if job["id"] == 2:
+                other = sqlite3.connect(self.db, timeout=0)
+                other.execute("UPDATE jobs SET status = 'scored' WHERE id = 1")
+                other.commit()
+            return real(self_, job)
+
+        with mock.patch.object(filters.Rules, "reason_to_drop", scored_meanwhile), \
+                mock.patch.object(config, "home_area", return_value={"name": "Home"}) as home:
+            filters.run(conn, rules, recheck=True)
+        self.assertEqual(home.call_count, 1)
+        self.assertEqual([r[0] for r in conn.execute("SELECT status FROM jobs ORDER BY id")],
+                         ["scored", "candidate", "candidate", "candidate", "filtered"])
+
+    def test_a_board_read_for_some_titles_skips_the_other_postings_text(self):
+        jobs = [{"title": t, "absolute_url": f"https://x/{t}", "content": "&lt;p&gt;Run it&lt;/p&gt;"} for t in ("Director, PMO", "Chef")]
+        with mock.patch.object(ats, "_get_json", return_value={"jobs": jobs}):
+            self.assertEqual([p.description for p in ats.greenhouse("acme", want=lambda title: "PMO" in title)], ["Run it", ""])
+            self.assertEqual([p.description for p in ats.greenhouse("acme")], ["Run it", "Run it"])
+
+    def test_smartrecruiters_says_when_a_city_job_is_remote(self):
+        place = ats._smartrecruiters_place
+        self.assertTrue(watchlist.location_ok(place({"city": "Atlanta", "remote": True, "fullLocation": "Atlanta, GA, United States"})))
+        self.assertFalse(watchlist.location_ok(place({"city": "Atlanta", "remote": False, "fullLocation": "Atlanta, GA, United States"})))
+        self.assertFalse(watchlist.location_ok(place({"city": "Toronto", "remote": True, "fullLocation": "Toronto, ON, Canada"})))
 
 
 class RunLock(unittest.TestCase):

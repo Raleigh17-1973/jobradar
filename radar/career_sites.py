@@ -196,6 +196,7 @@ def save(conn: sqlite3.Connection, items: Iterable[dict]) -> Dict[str, object]:
         if not key:
             continue
         base = site_base(it.get("url"))
+        conn.commit()       # before the site is read, so other runs can write meanwhile
         if base and answers(base):
             conn.execute("INSERT OR REPLACE INTO career_sites (company_key, url, system, found, source, checked_at) "
                          "VALUES (?, ?, 'workday', 1, 'web search', ?)", (key, base, now()))

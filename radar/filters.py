@@ -42,6 +42,7 @@ class Rules:
         self.blocked.update({_norm(c): "employer name hidden" for c in prefs.get("hidden_employer_names", [])})
         self.blocked_domains = [str(d).lower().strip().lstrip(".") for d in prefs.get("blocked_apply_domains") or []
                                 if d and str(d).strip()]
+        self.home_name = config.home_area().get("name") or "your home area"     # read once: a recheck asks for every job
 
     def reason_to_drop(self, job: sqlite3.Row) -> Optional[str]:
         title = _plain(job["title"])
@@ -89,8 +90,7 @@ class Rules:
             return "part-time role"
         return None
 
-    @staticmethod
-    def _location(signals: dict) -> Optional[str]:
+    def _location(self, signals: dict) -> Optional[str]:
         """A remote search's listing in some other city stays out until its posting says it's remote,
         unless the job was also seen in the area."""
         outside = set(signals.get("outside_search_area", []))
@@ -103,7 +103,7 @@ class Rules:
         if check["verdict"] == "restricted":
             return f"remote, but {check['why']}"
         if check["verdict"] != "remote":
-            return f"location {where} is not remote or in {config.home_area().get('name') or 'your home area'}"
+            return f"location {where} is not remote or in {self.home_name}"
         return None
 
 
@@ -187,6 +187,7 @@ def run(conn: sqlite3.Connection, prefs: dict, recheck: bool = False) -> Counter
     statuses = REFILTERABLE if recheck else ("new",)
     rows = conn.execute(f"SELECT * FROM jobs WHERE status IN ({','.join('?' * len(statuses))})", statuses).fetchall()
     outcomes = Counter()
+    changed = []
     for job in rows:
         # Jobs you brought back from the dashboard's Filtered out tab, and ones a full board review kept
         # (radar/board_review.py), skip the rules from then on.
@@ -194,8 +195,12 @@ def run(conn: sqlite3.Connection, prefs: dict, recheck: bool = False) -> Counter
         if signals.get("restored_by_you") or signals.get("kept_by_review"):
             continue
         reason = rules.reason_to_drop(job)
-        conn.execute("UPDATE jobs SET status = ?, filter_reason = ? WHERE id = ?",
-                     ("filtered" if reason else "candidate", reason, job["id"]))
+        status = "filtered" if reason else "candidate"
+        if (status, reason) != (job["status"], job["filter_reason"]):
+            changed.append((status, reason, job["id"], job["status"]))
         outcomes[reason or "candidate"] += 1
+    # A recheck goes through every filtered job. Saving only at the end, and only what changed, keeps the database free
+    # for other runs meanwhile. A job one of them scored in the meantime keeps its new status.
+    conn.executemany("UPDATE jobs SET status = ?, filter_reason = ? WHERE id = ? AND status = ?", changed)
     conn.commit()
     return outcomes

@@ -10,7 +10,9 @@ they go straight to scoring.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
+import inspect
 import json
 import re
 import sqlite3
@@ -69,11 +71,14 @@ def run(conn: sqlite3.Connection, cfg: dict, prefs: dict, max_age_days: int = 14
 
     def fetch(c):
         # Big boards (OpenAI lists 800+ jobs) sometimes time out once; one retry is enough.
-        return c, ats.FETCHERS[c["ats"]](c["slug"]) or ats.FETCHERS[c["ats"]](c["slug"])
+        read = ats.FETCHERS[c["ats"]]
+        want = {"want": lambda title: _title_passes(rules, title, c["name"])} \
+            if "want" in inspect.signature(read).parameters else {}
+        return c, read(c["slug"], **want) or read(c["slug"], **want)
 
     with ThreadPoolExecutor(max_workers=16) as pool:
         boards = list(pool.map(fetch, companies))
-    msgid = f"watchlist:{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H')}"
+    msgid = f"watchlist:{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M')}"
     counts = {"boards": len(companies), "unreachable": 0, "postings": 0, "fit": 0, "too_old": 0, "new": 0}
     unreachable: List[str] = []
     found = []
@@ -92,10 +97,15 @@ def run(conn: sqlite3.Connection, cfg: dict, prefs: dict, max_age_days: int = 14
                 continue
             counts["fit"] += 1
             found.append((c, p))
+    # SmartRecruiters needs a second read for a posting's text. Do those before the first write, and only for
+    # postings not saved with their text yet, so the database stays free for other runs.
+    described = {r[0] for r in conn.execute(
+        "SELECT s.source_job_id FROM sightings s JOIN jobs j ON j.id = s.job_id WHERE s.source = ? "
+        "AND length(COALESCE(j.description, '')) >= 500", (SOURCE,))}
+    found = [(c, ats._complete(p) if p.ats == "smartrecruiters" and _job_key(p.url) not in described
+              else dataclasses.replace(p, description="") if p.ats == "smartrecruiters" else p) for c, p in found]
     record_email(conn, msgid, EMAIL_SOURCE, "Company watchlist", f"{len(companies)} boards", now(), len(found))
     for c, p in found:
-        if p.ats == "smartrecruiters":
-            p = ats._complete(p)
         signals = {"watchlist": c.get("group") or True}
         if c.get("conflict"):
             signals["conflict_of_interest"] = config.conflict_note()

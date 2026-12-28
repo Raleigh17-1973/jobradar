@@ -77,6 +77,7 @@ If it prints a WARNING about misread listings, include that line in the summary.
 Then run `./jr history-save` with no file, so new jobs are matched against your history.
 
 ## 3c. Google for Jobs (in Chrome, every few hours)
+0. Run `./jr task-on extras`. If it prints ON, skip to step 3a: the extras task (`prompts/extras.md`) does this.
 1. Run `./jr google-due`. If it prints NOT DUE, skip to step 3a.
 2. Load the Chrome tools in one ToolSearch call:
    `select:mcp__claude-in-chrome__tabs_context_mcp,mcp__claude-in-chrome__tabs_create_mcp,mcp__claude-in-chrome__navigate,mcp__claude-in-chrome__javascript_tool,mcp__claude-in-chrome__computer,mcp__claude-in-chrome__browser_batch,mcp__claude-in-chrome__tabs_close_mcp`.
@@ -122,26 +123,33 @@ Then, for jobs still missing one (`./jr export --status candidate,scored,queued,
 Jobs are only scored from their full description. A job still without one waits, unscored, and is retried next run until it ages out.
 
 ## 3b. Triage new candidates (pass 1)
-1. `./jr export --described-only --descriptions --desc-chars 9000 --limit 30 --out data/triage_input.json`. If it wrote 0 jobs, skip to step 4d. It takes the 30 newest; the rest wait for the next run.
+1. `./jr export --described-only --descriptions --desc-chars 9000 --limit 30 --claim --out data/triage_input.json`. If it wrote 0 jobs, skip to step 4d. It takes the 30 newest; the rest wait for the next run. `--claim` leaves out jobs a fast check is scoring right now.
 2. Read `prompts/score.md`, `config/my_rules.md`, `config/candidate.md` and `config/preferences.yaml`, then score every job in `data/triage_input.json` following **Pass 1**.
 3. Write the JSON array to `data/triage_out.json`, then run `./jr save-scores data/triage_out.json`.
 
 ## 4. Research new Apply-rated jobs (pass 2)
-1. `./jr export --status scored --verdict apply --unresearched --descriptions --desc-chars 3500 --limit 8 --out data/research_in.json`. It takes the 8 highest scores; the rest wait for the next run.
+1. `./jr export --status scored --verdict apply --unresearched --descriptions --desc-chars 3500 --limit 8 --claim --out data/research_in.json`. It takes the 8 highest scores; the rest wait for the next run.
 2. For each job, follow **Pass 2** in `prompts/score.md`: news via WebSearch, ratings and salary via the Indeed connector's `get_company_data`, and the company's own posting if `apply_url` is empty. Never visit LinkedIn.
 3. Write `data/research_out.json`, then run `./jr save-scores data/research_out.json`.
 
+## 4a. Tell them now
+If step 3b or 4 rated any job `apply`, do steps 5 and 5b now, before the packets and drafts, so a strong job isn't held
+up by them. Do step 5 again at the end if anything changed since.
+
 ## 4b. Build packets for jobs you queued
 `./jr queue` lists your Apply clicks, freshest first. For up to 3 jobs marked "needs packet", follow `prompts/packet.md`:
-1. Run `./jr packet-context <id>`.
+1. Run `./jr packet-context <id>`. If it prints BUSY or ALREADY BUILT, leave that job: another run has it.
 2. Write the four files.
 3. Run `./jr packet-build <id> --word-only` until it prints "Clean". Always use `--word-only` here: it never opens Word,
    so a run can't hang on a macOS permission prompt or pop Word up on your screen. The PDFs and page counts are made
    when you sit down to apply.
 Never fill in or submit an application in this run. The apply task does that (`prompts/auto_apply.md`), when it's
 turned on, and so does Claude when you ask (`prompts/apply.md`). The apply task makes the PDFs itself.
+If you wrote fewer than 3, `./jr packets-ahead` lists strong jobs not decided on yet that are worth a packet now. Write
+those the same way, with `./jr packet-build <id> --word-only --ahead`, up to 3 packets in all.
 
 ## 4c. After you apply: follow-ups, referral asks, interview prep
+Run `./jr task-on extras`. If it prints ON, skip to step 4d: the extras task does this.
 Read `prompts/followup.md` once if either of the first two finds anything.
 1. `./jr followups-due`. If it lists jobs, draft a follow-up for each (prompts/followup.md), write
    `data/followups_out.json`, then `./jr followups-save data/followups_out.json`. If it prints NOT SAVED, fix those
@@ -216,6 +224,7 @@ First run `./jr run-done <token>` with the token from step 0. Then finish with 3
 - follow-ups, referral asks and interview briefs drafted, and the phone alert line (or why none was sent)
 - messages answered, and any marked "needs you"
 - your Apply queue from `./jr queue`'s last line: how many jobs, how many still need a packet, and how many need your account step
+- the "Unread for over a day" count from step 3, when it's over 50
 - any warnings or failed steps
 
 ## Classifying history emails

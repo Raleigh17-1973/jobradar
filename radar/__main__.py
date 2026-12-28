@@ -14,6 +14,9 @@
   chat-on / chat-start / chat-wait / chat-seen / chat-done / chat-file / chat-folder / chat-propose /
   chat-approvals   dashboard chat: Claude answers in the page within minutes, then live (radar/chat.py, prompts/chat.md)
   packet-context / packet-build   application packet for one job (see prompts/packet.md)
+  packets-ahead    strong jobs whose packet is worth writing before you decide (packet-build --ahead)
+  fast / fast-done the fast check between hourly runs: company boards, then jobs ready to score (radar/fast.py)
+  task-on          ON when a separate scheduled task does that part of the hourly run
   run-start / run-done   one scheduled run at a time: the later run waits for the earlier (radar/run_lock.py)
   queue            your Apply queue: which jobs need a packet, and which need your account step
   apply-start / apply-next / apply-hold / apply-clear / apply-held / apply-end
@@ -38,12 +41,13 @@ import argparse
 import json
 import sys
 from collections import Counter, defaultdict
+from datetime import datetime
 from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
 
 from . import (ats, career_sites, config, dashboard, describe, filters, followup, google_jobs, history, linkedin_search,
                liveness, network, parsers, remote_check, store, vc_boards, watchlist)
-from . import auto_apply, board_review, chrome, run_lock
+from . import auto_apply, board_review, chrome, claims, fast, run_lock
 from .gmail_imap import CredentialError, GmailIMAP
 
 
@@ -307,6 +311,7 @@ def cmd_run(args, settings) -> None:
           f"{describe.missing(conn)} live jobs still without one.")
     waiting = conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'candidate'").fetchone()[0]
     print(f"\n{waiting} candidates waiting for Claude to score (./jr export).")
+    print(f"Unread for over a day: {fast.backlog(conn, config.load('preferences').get('max_posting_age_days', 14))}.")
 
 
 def cmd_describe(args, settings) -> None:
@@ -352,6 +357,10 @@ def cmd_save_postings(args, settings) -> None:
           + (f" {blocked} dropped: apply link goes to a blocked site." if blocked else ""))
 
 
+def _clock(iso: str) -> str:
+    return datetime.fromisoformat(iso).astimezone().strftime("%b %-d, %-I:%M %p")
+
+
 def _job_row(conn, job_id: int):
     row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
     if row is None:
@@ -363,9 +372,21 @@ def cmd_packet_context(args, settings) -> None:
     from . import packet
     conn = store.connect(config.project_path(settings["paths"]["db"]))
     r = _job_row(conn, args.job_id)
+    signals = json.loads(r["signals"] or "{}")
+    if not args.take:
+        since = claims.holder(conn, claims.PACKET, r["id"])
+        if since:
+            print(f"BUSY: another session started this packet at {_clock(since)}. Leave it to that session "
+                  f"(or add --take if you know it stopped).")
+            return
+        built = signals.get("packet") or {}
+        if built.get("built_at"):
+            print(f"ALREADY BUILT at {_clock(built['built_at'])}, in {built.get('folder')}. "
+                  f"Add --take only to write it again.")
+            return
+    claims.take(conn, claims.PACKET, [r["id"]], force=args.take)
     folder = packet.folder_for(dict(r))
     folder.mkdir(parents=True, exist_ok=True)
-    signals = json.loads(r["signals"] or "{}")
     context = {
         "id": r["id"], "title": r["title"], "company": r["company"], "apply_url": r["apply_url"], "ats": r["ats"],
         "pay": {"min": r["salary_min"], "max": r["salary_max"], "source": r["salary_source"]},
@@ -433,9 +454,12 @@ def cmd_packet_build(args, settings) -> None:
     signals = json.loads(r["signals"] or "{}")
     signals["packet"] = {"folder": str(folder.relative_to(packet.FOLDER_BASE)), "built_at": store.now(),
                          "files": report["files"], "pdfs": report["pdfs"]}
-    conn.execute("UPDATE jobs SET signals = ?, status = CASE WHEN status IN ('scored', 'queued', 'maybe') "
+    # A packet written ahead of your decision leaves the job where it is; your Apply click then makes it ready at once.
+    moves = "('queued')" if args.ahead else "('scored', 'queued', 'maybe')"
+    conn.execute(f"UPDATE jobs SET signals = ?, status = CASE WHEN status IN {moves} "
                  "THEN 'packet_ready' ELSE status END WHERE id = ?", (json.dumps(signals, sort_keys=True), r["id"]))
     conn.commit()
+    claims.release(conn, claims.PACKET, [r["id"]])
     print(f"Clean. Packet ready in {folder.relative_to(packet.FOLDER_BASE)}:")
     for name in report["files"]:
         print(f"  {name}")
@@ -580,6 +604,12 @@ def cmd_export(args, settings) -> None:
     if args.described_only:
         where += " AND LENGTH(COALESCE(description, '')) >= ?"
         params = params + [describe.MIN_DESCRIPTION]
+    if args.claim:
+        # Jobs another run is scoring right now stay with that run.
+        busy = claims.held_by_others(conn, claims.SCORE)
+        if busy:
+            where += f" AND id NOT IN ({','.join('?' * len(busy))})"
+            params = params + busy
     if args.missing_descriptions:
         # The jobs to look up by hand: the best title fits first, then the newest (filters.TitleFit).
         fit = filters.title_fit()
@@ -589,6 +619,9 @@ def cmd_export(args, settings) -> None:
     else:
         rows = conn.execute(f"SELECT * FROM jobs WHERE {where} ORDER BY COALESCE(score, 0) DESC, first_seen DESC "
                             "LIMIT ?", params + [args.limit]).fetchall()
+    if args.claim:
+        mine = set(claims.take(conn, claims.SCORE, [r["id"] for r in rows]))
+        rows = [r for r in rows if r["id"] in mine]
     out = []
     for r in rows:
         signals = json.loads(r["signals"] or "{}")
@@ -615,6 +648,58 @@ def cmd_export(args, settings) -> None:
         print(f"Wrote {len(out)} jobs to {args.out}")
     else:
         print(text)
+
+
+def cmd_fast(args, settings) -> None:
+    """The fast check up to the point where Claude takes over: company boards, then every job ready to score."""
+    ok, message = fast.start(settings)
+    if not ok:
+        print(message)
+        return
+    conn = store.connect(config.project_path(settings["paths"]["db"]))
+    prefs = config.load("preferences")
+    watch = config.load_optional("watchlist")
+    if watch.get("enabled"):
+        cmd_watch(args, settings)
+    # Same clean-up as the hourly run gives its new jobs: your history, people you know, repeats.
+    history.connect_schema(conn)
+    history.match_jobs(conn)
+    network.match_jobs(conn)
+    _close_duplicates(conn)
+    # The best title fits first: what doesn't fit in this check waits for the next one.
+    fit = filters.title_fit(prefs)
+    ready = conn.execute("SELECT id, title, first_seen FROM jobs WHERE status = 'candidate' "
+                         "AND LENGTH(COALESCE(description, '')) >= ?", (describe.MIN_DESCRIPTION,)).fetchall()
+    busy = set(claims.held_by_others(conn, claims.SCORE))
+    ready = sorted((r for r in ready if r["id"] not in busy), key=lambda r: (fit(r["title"]), r["first_seen"]), reverse=True)
+    ids = [r["id"] for r in ready[:fast.options(settings)["score_limit"]]]
+    if not ids:
+        print("NOTHING TO SCORE.")
+        return
+    cmd_export(argparse.Namespace(status="candidate", verdict=None, ids=",".join(map(str, ids)), limit=len(ids),
+                                  unresearched=False, missing_descriptions=False, described_only=True,
+                                  descriptions=True, desc_chars=9000, claim=True, out="data/fast_triage.json"), settings)
+    if len(ready) > len(ids):
+        print(f"{len(ready) - len(ids)} more ready to score wait for the next check.")
+
+
+def cmd_fast_done(args, settings) -> None:
+    print(fast.done())
+
+
+def cmd_packets_ahead(args, settings) -> None:
+    """Strong jobs worth a packet before you decide."""
+    rows = fast.packets_ahead(_db(settings), settings)
+    if not rows:
+        print("No packets to write ahead.")
+    for r in rows:
+        print(f"{r['id']:>5}  {r['company']}: {r['title']} ({r['score']})")
+
+
+def cmd_task_on(args, settings) -> None:
+    """Whether a separate scheduled task does this part, so the hourly run can skip it."""
+    on = {"fast": fast.options(settings)["enabled"], "extras": bool(settings.get("extras_task"))}[args.task]
+    print("ON" if on else "OFF")
 
 
 def cmd_save_scores(args, settings) -> None:
@@ -1083,6 +1168,7 @@ def main() -> None:
     p.add_argument("--missing-descriptions", action="store_true", help="only jobs with no full description yet")
     p.add_argument("--described-only", action="store_true", help="only jobs with a full description (for scoring)")
     p.add_argument("--descriptions", action="store_true", help="include job descriptions")
+    p.add_argument("--claim", action="store_true", help="claim these jobs for scoring, and leave out ones another run claimed")
     p.add_argument("--desc-chars", type=int, default=4000)
     p.add_argument("--out", help="write to this file (relative to jobradar/) instead of printing")
     p.set_defaults(func=cmd_export)
@@ -1197,11 +1283,13 @@ def main() -> None:
 
     p = sub.add_parser("packet-context", help="create a job's application folder and context.json")
     p.add_argument("job_id", type=int)
+    p.add_argument("--take", action="store_true", help="even if another session started it, or it's already built")
     p.set_defaults(func=cmd_packet_context)
 
     p = sub.add_parser("packet-build", help="render résumé, cover letter and PDFs, then run every check")
     p.add_argument("job_id", type=int)
     p.add_argument("--word-only", action="store_true", help="Word files and checks only, without opening Word (scheduled runs)")
+    p.add_argument("--ahead", action="store_true", help="written before you decided: the job stays where it is until your click")
     p.set_defaults(func=cmd_packet_build)
 
     p = sub.add_parser("queue", help="your Apply queue: packet state and what signing in takes")
@@ -1339,6 +1427,19 @@ def main() -> None:
     p = sub.add_parser("referrals-save", help="check and store referral asks")
     p.add_argument("file")
     p.set_defaults(func=cmd_referrals_save)
+
+    p = sub.add_parser("fast", help="the fast check: read the watched boards and hand over every job ready to score")
+    p.set_defaults(func=cmd_fast)
+
+    p = sub.add_parser("fast-done", help="end the fast check")
+    p.set_defaults(func=cmd_fast_done)
+
+    p = sub.add_parser("packets-ahead", help="strong jobs whose packet is worth writing before you decide")
+    p.set_defaults(func=cmd_packets_ahead)
+
+    p = sub.add_parser("task-on", help="ON when a separate scheduled task does this part of the hourly run")
+    p.add_argument("task", choices=["fast", "extras"])
+    p.set_defaults(func=cmd_task_on)
 
     p = sub.add_parser("alerts", help="one line for a phone notification, or NO ALERT")
     p.add_argument("--dry-run", action="store_true", help="show the line without marking anything as announced")
