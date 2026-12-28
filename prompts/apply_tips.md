@@ -58,6 +58,11 @@ tip cost a failed field or a lost form once. Add to it when a site surprises you
 - Experience, language and education open inline forms with their own ADD buttons; save each before the next.
 - Picking Yes on travel questions adds frequency dropdowns (25% to 100%); ask the user.
 - The SUBMIT shown on step 1 of 4 submits the whole application.
+- **Forms at `/job/<id>/apply/email`:** no account and no emailed code; an email address opens the form.
+  The résumé import invents months for year-only jobs and a certificate number ("CRS-0"): remove or clear them. PMP isn't
+  on its certificate list, and the "Other Certification" box only takes a URL. New language rows default to Translate and Teach = Yes.
+  Picking a source opens a required "Specific Source?" list (LinkedIn is on it), and the imported education row needs its
+  Degree picked ("Bachelors"); neither shows as missing until Submit.
 
 ## viRecruit (law firms)
 - Flow: email address, emailed link (the user's), Parse Resume, then one My Profile page of sections, each with
@@ -84,3 +89,36 @@ tip cost a failed field or a lost form once. Add to it when a site surprises you
   the missing ones, and save through to Review again. Typing dates into the month box after focusing it with JS works;
   clicking the spinbutton directly does not. Fill Role Description boxes with real typing (`fill_form`), not a JS
   value setter, or they save empty.
+- **Workday Save and Continue after a textarea:** the first click often only blurs the field and the page stays put.
+  Read the step name afterward and click again if it hasn't moved.
+- **Workday résumé upload may not fill work history:** add one row per job from `work_history_for_forms` in
+  profile.yaml. Skills pickers toggle items on Enter, so add one skill, check the field, then move on.
+
+## Eightfold
+- The résumé upload opens a "Candidate Privacy" modal (I ACKNOWLEDGE / CANCEL) that is easy to miss; nothing
+  uploads or parses until it's acknowledged. `upload_file` on the "Select file" button works once per page load;
+  after that, reveal the hidden `input[type=file]` (display:block, an aria-label) and upload to its uid.
+- After the upload, name, email, phone, country, state and city fill from the résumé. Dropdowns are listboxes:
+  a JS `.click()` on the combobox, then on the visible `[role=option]`.
+
+## Rippling
+- Upload the résumé first: it fills name, email, phone, company and location. The cover letter is a second upload.
+- A long-answer box filled in one go can look full but count as empty ("0/1000 ... This field is required"). Clear it
+  with the native value setter plus an `input` event, focus it and type the text with `type_text`. Check the
+  counter matches before Apply.
+- Single-selects open on a real click (uid), then pick the `[role=option]`. "If yes, add a comment" boxes open from the
+  "Add comment" button under that question.
+- Apply stays disabled until the last field loses focus. Click a heading first.
+
+## Avature
+- The résumé upload may need no account, but Continue can lead to a Register page with a required
+  password, so it's an account job. The parser prefills work history and a long Skills list; both need checking
+  (it can give a job the wrong start year and add skills that aren't on the résumé).
+
+## UKG (rec.pro.ukg.net, ultipro.com)
+- Needs the user's sign-in. Upload the résumé first: it pre-fills, then "Save and continue" (not the submit) opens the questions.
+- The parser puts keywords in Address 1 and 2, ends the current job this month, invents months for older jobs and guesses skill
+  levels. Fix the address, blank the "To" date, remove any row with invented dates and set every skill to Not Specified.
+- Behaviors and Motivations: the options have blank values, so `fill` or setting `value` adds the first one. Set
+  `selectedIndex` by option text in JS, fire `change`, then click Add.
+- Each document has a type list: the cover letter arrives as "Resume". Race appears only after Not Hispanic/Latino.
