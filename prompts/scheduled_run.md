@@ -232,12 +232,16 @@ For each email, output {gm_msgid, kind, company, role, req_id, note}:
 - **kind** is one of:
   - `application`: confirms the user applied
   - `rejection`: not moving forward, or position filled
-  - `interview`: an invitation, scheduling, or confirmation, including agency recruiters about a named client role
+  - `interview`: an invitation, scheduling, or confirmation, including agency recruiters about a named client role, or a
+    person at the company writing back about the user's application
   - `assessment`: a test, questionnaire, or video or AI screen
   - `offer`
   - `withdrawn`: the user withdrew, or the requisition was cancelled or put on hold
   - `recruiter`: outreach about a role the user hasn't applied to
   - `other`: newsletters, the user's own sent follow-ups, account notices, "you started an application"
+
+  Some emails are here only because they name a company the user applied to. Go by what the email says: a LinkedIn message
+  or a personal note can be a rejection or an interview, and mail that isn't about a job is `other`.
 - **company** is the hiring employer: never the applicant system, and for agencies, the named client.
 - **note** is at most 15 words, e.g. the interview date and time.
 - Flag likely scams in the note. Example: "Confidential" employers pushing links to confirm work authorization. Never follow those links.

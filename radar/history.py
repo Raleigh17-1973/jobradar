@@ -4,6 +4,9 @@
   ./jr history-export           unclassified emails as JSON for Claude to classify
   ./jr history-save FILE        store Claude's classifications, rebuild `applications`, match jobs
 
+Two kinds of search find the emails: fixed phrases (QUERIES), and the names and mail domains of companies you've applied
+to, because a person writing back often uses none of those phrases ("Are you free to talk this week?").
+
 Each email is classified by Claude (wording differs across Workday, Greenhouse, recruiters...), and the
 `applications` table is rebuilt from all classified emails every time, so a correction anywhere just re-runs.
 """
@@ -68,6 +71,27 @@ QUERIES = [
 EXCLUDE = ("-from:(jobalerts-noreply@linkedin.com OR jobs-listings@linkedin.com OR donotreply@jobalert.indeed.com "
            "OR donotreply@match.indeed.com OR info@glassdoor.com OR substack.com)")
 EXCERPT_CHARS = 1200
+
+# Mail from companies you've applied to. Their names also turn up in bank alerts, receipts and family email, so each
+# match's headers are checked (_from_an_employer) before it's kept.
+TERMS_PER_SEARCH = 25
+FREE_MAIL = {"gmail.com", "googlemail.com", "yahoo.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "icloud.com",
+             "me.com", "mac.com", "aol.com", "comcast.net", "att.net", "sbcglobal.net", "ameritech.net", "verizon.net",
+             "protonmail.com", "proton.me"}
+# Applicant systems and job sites send for many employers, so their domains say nothing about which company wrote.
+HIRING_SYSTEM = re.compile(
+    r"(^|[.@])(my)?workday(jobs)?\.com$|greenhouse(-mail)?\.io$|ashbyhq\.com$|lever\.co$|icims\.com$|jobvite\.com$|dayforce\.com$"
+    r"|workable(mail)?\.com$|(^|[.@])adp\.com$|successfactors\.(com|eu)$|rippling\.com$|(^|[.@])gem\.com$|smartrecruiters\.com$"
+    r"|bamboohr\.com$|paylocity\.com$|eightfold\.ai$|newtonsoftware\.com$|avature\.net$|hirebridge(mail)?\.com$"
+    r"|teamtailor(-mail)?\.com$|brassring\.com$|apploi\.com$|applicantemails\.com$|yello\.co$|trakstar\.com$|ultipro\.com$"
+    r"|ukg\.net$|silkroad\.com$|pinpoint\.email$|gr8people\.com$|cloud\.oracle\.com$|criteriacorp\.com$|phenom\w*\.com$"
+    r"|jobgether\.com$")
+JOB_SITE = re.compile(r"(^|[.@])(linkedin|indeed|glassdoor|ziprecruiter|wellfound)\.com$")
+AUTOMATED = re.compile(r"no[._-]?reply|do[._-]?not[._-]?reply|notif|alert|invoice|statement|receipt|billing|account|security"
+                       r"|verif|confirm|newsletter|updates?\b|marketing|rewards|support|mailer|bounce", re.I)
+HIRING_SENDER = re.compile(r"\b(careers?|recruit\w*|talent|hiring|human ?resources|hr)\b", re.I)
+ACCOUNT_NOTICE = re.compile(r"^verify\b|\bverify your\b|reset your password|confirm your (identity|email)|(security|single-use|"
+                            r"verification|one-time) (pass)?code|\bnew jobs?\b|job alert", re.I)
 KIND_TO_STATUS = {"application": "applied", "assessment": "interview", "interview": "interview",
                   "offer": "offer", "rejection": "rejected", "withdrawn": "withdrawn"}
 STATUS_RANK = {"applied": 0, "interview": 1, "offer": 2, "rejected": 3, "withdrawn": 3}
@@ -102,13 +126,72 @@ def _excerpt(msg) -> str:
     return re.sub(r"\s+", " ", text).strip()[:EXCERPT_CHARS]
 
 
+def _mail_domain(address: str) -> str:
+    """'jo@mail.acme.com' -> 'acme.com', 'jo@acme.co.uk' -> 'acme.co.uk'."""
+    parts = address.rsplit("@", 1)[-1].lower().split(".")
+    keep = 3 if len(parts) > 2 and len(parts[-1]) == 2 and parts[-2] in ("co", "com", "org", "net", "ac") else 2
+    return ".".join(parts[-keep:]) if len(parts) > 1 else ""
+
+
+def employer_terms(conn: sqlite3.Connection) -> List[str]:
+    """Gmail search terms for every company you've applied to: its name, and the domain any of its people or its own
+    careers address has written from (someone@acme-corp.com may never spell out "Acme")."""
+    connect_schema(conn)
+    names: Dict[str, str] = {}
+    for (company,) in conn.execute("SELECT company FROM applications UNION SELECT company FROM jobs WHERE applied_at IS NOT NULL"):
+        plain = re.sub(r"^the\s+|\(.*?\)", " ", company or "", flags=re.I)
+        # IMAP searches are plain ASCII, and Gmail ignores marks like ® anyway.
+        name = re.sub(r'[^\x21-\x7e]+|[\s",*]+', " ", _COMPANY_SUFFIXES.sub("", plain))
+        name = re.sub(r"\s+", " ", name).strip(" .-")
+        if len(name) > 2:
+            names.setdefault(name.lower(), f'"{name}"')
+    domains = set()
+    for (sender,) in conn.execute("SELECT DISTINCT sender FROM history_emails WHERE company IS NOT NULL AND company != '' "
+                                  "AND kind IN ({})".format(",".join("?" * len(KIND_TO_STATUS))), list(KIND_TO_STATUS)):
+        address = parseaddr(sender or "")[1].lower()
+        domain = _mail_domain(address)
+        if domain and domain not in FREE_MAIL and not HIRING_SYSTEM.search(address) and not JOB_SITE.search(address):
+            domains.add(f"from:{domain}")
+    return sorted(names.values()) + sorted(domains)
+
+
+def _from_an_employer(headers) -> bool:
+    """Whether an email that names a company you applied to looks like it's from the company, its applicant system or a
+    recruiter, going by who sent it. Claude still reads what's kept and marks anything else `other`."""
+    name, address = parseaddr(str(headers["From"] or ""))
+    address, subject = address.lower(), str(headers["Subject"] or "")
+    local = address.split("@", 1)[0]
+    if JOB_SITE.search(address):
+        return local.endswith("hit-reply")        # a person's LinkedIn message; the rest is alerts
+    if _mail_domain(address) in FREE_MAIL or ACCOUNT_NOTICE.search(subject):
+        return False
+    if HIRING_SYSTEM.search(address) or HIRING_SENDER.search(f"{name} {local}"):
+        return True
+    bulk = headers["List-Unsubscribe"] or headers["List-Id"] or headers["Precedence"]
+    return not bulk and not AUTOMATED.search(local)
+
+
+def _employer_mail(conn: sqlite3.Connection, gm, days: int, seen: set) -> List[str]:
+    """UIDs, beyond those in `seen`, of recent mail from companies you've applied to that isn't stored yet."""
+    terms = employer_terms(conn)
+    found = set()
+    for i in range(0, len(terms), TERMS_PER_SEARCH):
+        found.update(gm.search(f"({' OR '.join(terms[i:i + TERMS_PER_SEARCH])}) {EXCLUDE} -from:me newer_than:{days}d"))
+    fresh = _not_stored(conn, gm, sorted(found - seen, key=int))
+    return [m.uid for m in gm.fetch_headers(fresh) if _from_an_employer(m.parsed())] if fresh else []
+
+
+def _not_stored(conn: sqlite3.Connection, gm, uids: List[str]) -> List[str]:
+    ids = gm.gm_msgids(uids)
+    return [u for u in uids if ids.get(u) and not conn.execute(
+        "SELECT 1 FROM history_emails WHERE gm_msgid = ?", (ids[u],)).fetchone()]
+
+
 def collect(conn: sqlite3.Connection, gm, days: int) -> int:
     """Store new candidate emails from the last `days` days. Returns how many were added."""
     connect_schema(conn)
-    uids = sorted({u for q in QUERIES for u in gm.search(f"{q} {EXCLUDE} newer_than:{days}d")}, key=int)
-    ids = gm.gm_msgids(uids)
-    new = [u for u in uids if ids.get(u) and not conn.execute(
-        "SELECT 1 FROM history_emails WHERE gm_msgid = ?", (ids[u],)).fetchone()]
+    uids = {u for q in QUERIES for u in gm.search(f"{q} {EXCLUDE} newer_than:{days}d")}
+    new = sorted(_not_stored(conn, gm, sorted(uids, key=int)) + _employer_mail(conn, gm, days, uids), key=int)
     added = 0
     for msg in gm.fetch(new):
         m = msg.parsed()

@@ -127,7 +127,7 @@ class GmailIMAP:
         return self._fetch(uids, "BODY.PEEK[]")
 
     def fetch_headers(self, uids: List[str]) -> Iterator[RawMessage]:
-        return self._fetch(uids, "BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)]")
+        return self._fetch(uids, "BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE LIST-UNSUBSCRIBE LIST-ID PRECEDENCE)]")
 
     def _require_writable(self) -> None:
         if self.readonly:

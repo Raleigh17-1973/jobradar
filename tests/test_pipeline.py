@@ -1167,6 +1167,92 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class EmployerMail(unittest.TestCase):
+    """Replies from companies you've applied to, found by company name and mail domain."""
+
+    PERSON = "From: Jo Park <jo.park@acmecorp.com>\nSubject: Program Lead\n"
+
+    class Mailbox:
+        """Answers name and domain searches the way Gmail does; the fixed-phrase searches find `phrased`."""
+        def __init__(self, mails, phrased=()):
+            self.mails, self.phrased, self.queries = mails, set(phrased), []
+
+        def search(self, query):
+            self.queries.append(query)
+            if query.split(" -from:")[0] in history.QUERIES:
+                return sorted(self.phrased)
+            terms = [w.strip('"').lower() for w in query[1:query.index(")")].split(" OR ")]
+            return [u for u, raw in self.mails.items()
+                    if any((w[5:] if w.startswith("from:") else w) in raw.lower() for w in terms)]
+
+        def gm_msgids(self, uids):
+            return {u: f"g{u}" for u in uids}
+
+        def fetch(self, uids):
+            from radar.gmail_imap import RawMessage
+            return [RawMessage(u, f"g{u}", ("Date: Mon, 05 Jan 2026 15:00:00 +0000\n" + self.mails[u]).encode()) for u in uids]
+
+        fetch_headers = fetch
+
+    def setUp(self):
+        self.conn = connect(":memory:")
+        history.connect_schema(self.conn)
+        job_id, _ = upsert_job(self.conn, ParsedJob("linkedin", "1", "Program Lead", "Acme Home Goods Corporation", "Remote"))
+        self.conn.execute("UPDATE jobs SET status = 'applied', applied_at = '2026-01-02T15:00:00+00:00' WHERE id = ?", (job_id,))
+        upsert_job(self.conn, ParsedJob("linkedin", "2", "Program Lead", "Globex", "Remote"))
+        self.confirmed_by("Acme Careers <careers@mail.acmecorp.com>")
+
+    def confirmed_by(self, sender):
+        self.conn.execute("INSERT OR REPLACE INTO history_emails (gm_msgid, sender, kind, company) VALUES (?, ?, 'application', "
+                          "'Acme Home Goods')", (sender, sender))
+
+    def kept(self, mails, phrased=()):
+        self.mailbox = self.Mailbox({str(i): raw for i, raw in enumerate(mails, 1)}, phrased)
+        history.collect(self.conn, self.mailbox, 3)
+        return [r[0] for r in self.conn.execute("SELECT gm_msgid FROM history_emails WHERE gm_msgid LIKE 'g%' ORDER BY gm_msgid")]
+
+    def test_terms_are_names_and_own_domains(self):
+        for sender in ("Acme <no-reply@us.greenhouse-mail.io>", "acme@myworkday.com", "Jo <jo@gmail.com>", "LinkedIn <x@linkedin.com>"):
+            self.confirmed_by(sender)
+        self.conn.execute("INSERT INTO applications (company, company_key, status) VALUES ('The Café® Group (Remote)', 'x', 'applied')")
+        self.assertEqual(history.employer_terms(self.conn), ['"Acme Home Goods"', '"Caf Group"', "from:acmecorp.com"])
+
+    def test_a_personal_reply_is_found_by_domain_or_by_name(self):
+        self.assertEqual(self.kept([self.PERSON + "\nAre you free to talk this week?",
+                                    "From: Sam <sam@staffing.example>\nSubject: Hi\n\nI work with Acme Home Goods.",
+                                    "From: Lee <lee@globex.example>\nSubject: Hi\n\nGlobex has news."]), ["g1", "g2"])
+
+    def test_each_email_is_stored_once(self):
+        mails = [self.PERSON + "\nHello"]
+        self.assertEqual(self.kept(mails, phrased=["1"]), ["g1"])
+        self.assertEqual(self.kept(mails), ["g1"])
+
+    def test_mail_that_only_mentions_the_company_is_left_out(self):
+        body = "\nAcme Home Goods"
+        self.assertEqual(self.kept([
+            "From: Bank <no.reply.alerts@bank.example>\nSubject: Daily summary\n" + body,
+            "From: Aunt Pat <pat@gmail.com>\nSubject: Dinner\n" + body,
+            "From: Shop <hello@shop.example>\nSubject: Sale\nList-Unsubscribe: <mailto:x@shop.example>\n" + body,
+            "From: LinkedIn <jobs-noreply@linkedin.com>\nSubject: Jobs for you\n" + body,
+            "From: Acme Careers <acme@otp.workday.com>\nSubject: Verify your candidate account\n" + body]), [])
+
+    def test_hiring_systems_and_linkedin_messages_are_kept(self):
+        body = "\nAcme Home Goods"
+        self.assertEqual(self.kept([
+            "From: no-reply@us.greenhouse-mail.io\nSubject: Update on the Program Lead position\n" + body,
+            "From: Acme Talent Team <talent-noreply@acmecorp.com>\nSubject: Your status\nPrecedence: bulk\n" + body,
+            "From: Sam Roe <hit-reply@linkedin.com>\nSubject: Sam sent you a message\nList-Unsubscribe: <x>\n" + body]),
+            ["g1", "g2", "g3"])
+
+    def test_searches_are_split_and_limited_to_recent_mail(self):
+        for i in range(60):
+            self.conn.execute("INSERT INTO applications (company, company_key, status) VALUES (?, ?, 'applied')", (f"Widget Maker {i}", str(i)))
+        self.kept([])
+        by_company = self.mailbox.queries[len(history.QUERIES):]
+        self.assertEqual(len(by_company), 3)
+        self.assertTrue(all(q.endswith("newer_than:3d") and "-from:me" in q for q in by_company))
+
+
 class AfterYouApply(unittest.TestCase):
     """Follow-ups, the Sent it button, outcome linking and phone alerts."""
 
