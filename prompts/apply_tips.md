@@ -20,6 +20,8 @@ tip cost a failed field or a lost form once. Add to it when a site surprises you
 - Questions before opening: `boards-api.greenhouse.io/v1/boards/<board>/jobs/<id>?questions=true`.
 - Dropdowns are react-select: a real click on the combobox, then a JS `.click()` on the visible `[role=option]`.
   The phone-country list is always in the DOM, so pick only visible options (offsetParent set, height > 0).
+- Open and pick one dropdown at a time (click its uid, pick, check it closed). Queued clicks land on open menus and pick
+  wrong options. JS mouse or key events don't open them.
 - "Please identify your race" appears only after Hispanic/Latino = No.
 - Invisible reCAPTCHA usually passes on its own. An image challenge is the user's.
 
@@ -75,6 +77,9 @@ tip cost a failed field or a lost form once. Add to it when a site surprises you
 - The modal isn't reachable by `querySelector`; use snapshot uids.
 - Work entries need a City. Education years can't be cleared once edited.
 - The privacy checkbox needs a click on its "I consent" label. Leave "Follow <company>" unticked.
+- "We couldn't submit your application" can be wrong (seen Dec 2026). Don't click Submit again: reload the job page and
+  look for "Application submitted" first.
+- Years questions take one number only. Click a radio's "Yes"/"No" text, not the radio itself.
 
 ## Others with no account
 - **Pinpoint:** react-select; a JS ArrowDown keydown on the input, then mousedown/mouseup/click on the option.
